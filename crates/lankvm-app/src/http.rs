@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -306,6 +307,23 @@ fn route(app: &Arc<App>, url: &str, payload: &Value) -> Value {
             }
             save(app.profile.as_deref(), &config);
             json!({"ok": true})
+        }
+        "/api/send-tree" => {
+            let paths: Vec<PathBuf> = payload
+                .get("paths")
+                .and_then(|value| value.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|value| value.as_str())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match crate::clipboard_sync::request_send(paths) {
+                Ok(()) => json!({"ok": true}),
+                Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
+            }
         }
         "/api/emergency" => {
             engine::emergency_release(app, "api");

@@ -19,6 +19,76 @@ pub const DEFAULT_DATA_PORT: u16 = 45_872;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45_870;
 
 #[cfg(windows)]
+fn show_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST,
+    };
+
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "LAN-KVM".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error(message: &str) {
+    eprintln!("{message}");
+}
+
+/// Explorer/SendTo launches this process with `--send-to <paths>`. Forward the
+/// selection to the running tray app, which owns the clipboard link.
+#[cfg(windows)]
+fn send_to_running_app(args: &[String]) -> ! {
+    use std::io::{Read, Write};
+
+    let paths: Vec<String> = args
+        .iter()
+        .skip_while(|arg| arg.as_str() != "--send-to")
+        .skip(1)
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        show_error("沒有選取任何檔案或資料夾。");
+        std::process::exit(1);
+    }
+
+    let body = serde_json::json!({ "paths": paths }).to_string();
+    let result = (|| -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", DEFAULT_HTTP_PORT))?;
+        write!(
+            stream,
+            "POST /api/send-tree HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    })();
+
+    match result {
+        Ok(response) if response.contains("\"ok\":true") => std::process::exit(0),
+        Ok(response) => {
+            let detail = response.split("\r\n\r\n").nth(1).unwrap_or(&response);
+            show_error(&format!("LAN-KVM 無法傳送：{detail}"));
+            std::process::exit(1);
+        }
+        Err(err) => {
+            show_error(&format!(
+                "LAN-KVM 未執行或無法連線：{err}\n請先開啟 LAN-KVM。"
+            ));
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn run_progress_test() -> ! {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -54,6 +124,9 @@ fn main() {
     }
     if args.iter().any(|a| a == "--progress-test") {
         run_progress_test();
+    }
+    if args.iter().any(|a| a == "--send-to") {
+        send_to_running_app(&args);
     }
 
     let mut http_port = DEFAULT_HTTP_PORT;

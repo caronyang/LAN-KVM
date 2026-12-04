@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.18-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.0-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,15 +11,14 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.1.18（目錄傳送進度視窗）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.2.0（明確的「以 LAN-KVM 傳送」）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
-> v1.1.18 新增目錄傳送的置頂進度視窗：傳送中顯示「正在接收資料夾 1.0 / 3.6 GB」，
-> 完成後變成「資料夾已接收／現在可以貼上了」並發出提示音。測試 log 中 3.68 GB、
-> 10,835 個檔案約 3.7 分鐘完成。
-> v1.1.17 改用分塊串流傳送目錄，不再把整個目錄塞進一個記憶體 frame，因此 GB 級目錄也能
-> 傳送，沒有舊版 128 MB 上限。先掃描 manifest，再以每塊 1 MiB 串流檔案；接收端要收到最後
-> 一個位元組才更新剪貼簿，所以不會貼到殘缺的目錄。
+> v1.2.0 讓一般 Ctrl+C／Ctrl+V 完全維持 1.1.15 行為（128 MB／200 個檔案、目錄 5,000 個
+> 項目），另外在右鍵選單與「傳送到」加入 **以 LAN-KVM 傳送**。只有選這個動作時才用 1.1.17
+> 的分塊串流：上限 16 GB、650 MB 單檔也可以，兩端顯示置頂進度視窗，接收端完成後把 bundle
+> 放進剪貼簿再貼上。剪貼簿只保留目前這一份 bundle；剪貼簿換內容或程式啟動時會刪除舊的，
+> 不會隨每次複製累積硬碟或記憶體。
 > v1.1.16 改用和 Explorer 相同的方式把收到的檔案／目錄放進剪貼簿：shell data object，
 > 同時帶 `CF_HDROP`、`Shell IDList Array` 與 `FileNameW`，避免「貼上」反灰。
 > v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留。
@@ -63,7 +62,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.1.18.exe
+LAN-KVM-Setup-1.2.0.exe
 ```
 
 執行（UAC 按「是」），選 English 或 繁體中文，然後：
@@ -79,7 +78,7 @@ LAN-KVM-Setup-1.1.18.exe
 IT 大量部署可用無聲安裝：
 
 ```powershell
-LAN-KVM-Setup-1.1.18.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -113,7 +112,7 @@ LAN-KVM-Setup-1.1.18.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.18.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.0.exe
 ```
 
 本機檢查：
@@ -146,6 +145,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
 - [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
 - [Release notes v1.1.18](docs/release-notes-v1.1.18.md)
+- [Release notes v1.2.0](docs/release-notes-v1.2.0.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 
@@ -159,12 +159,16 @@ cargo build -p lankvm-devtools
 - **剪貼簿需要兩台都登入**：登入畫面只支援鍵鼠。
 - **富格式剪貼簿需要兩台都是 v1.1.14 以上**：舊版仍可同步文字／圖片／檔案，但無法套用
   Excel／Word 的富格式 frame。
-- **目錄複製需要兩台都是 v1.1.17 以上**：v1.1.17 使用串流 frame，1.1.15／1.1.16
-  接收端無法解碼；1.1.17 接收端仍可接受舊版送出的整包 tree。串流目錄上限 16 GB／
-  200,000 個項目，會跳過目錄 junction／symlink，且不保留檔案屬性、ACL 與時間戳記。
-- **大型目錄要等進度視窗顯示「資料夾已接收」再貼上**：目錄會先寫到
+- **一般目錄複製仍維持 1.1.15 限制**：128 MB／200 個平面檔案，目錄 128 MB／5,000 個項目。
+  只有「以 LAN-KVM 傳送」才走串流。
+- **「以 LAN-KVM 傳送」需要兩台都是 v1.2.0**：1.1.x 接收端無法解碼串流 frame。一般文字／
+  圖片／檔案／目錄同步仍可與 1.1.15 相通。串流上限 16 GB／200,000 個項目，會跳過目錄
+  junction／symlink，且不保留檔案屬性、ACL 與時間戳記。
+- **大型傳送要等進度視窗顯示「資料夾已接收」再貼上**：資料會先寫到
   `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是上一個剪貼簿內容。進度視窗每 128 MB
   更新一次，完成後會停留 9 秒。接收端需要足夠的磁碟空間。
+- **剪貼簿 bundle 不會一直累積**：只保留目前剪貼簿引用的那一份；剪貼簿換成文字、另一組
+  檔案或下一次傳送時會刪除舊的，程式啟動時也會清除上次留下的暫存。
 - **目錄貼上需要接收端是 v1.1.16 以上**：v1.1.15 只寫入裸 `CF_HDROP`，
   Windows 11 可能讓「貼上」反灰。
 - **多螢幕／混合 DPI** 尚未實機驗收。

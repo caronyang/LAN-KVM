@@ -220,6 +220,27 @@ Explorer 複製資料夾時，`CF_HDROP` 裡是目錄路徑。1.1.14 之前 `bui
 - 視窗文字依 `config.lang` 切換中英文
 - `--progress-test` 可在不傳檔案的情況下檢查視窗是否正常顯示
 
+### 1.13 明確「以 LAN-KVM 傳送」（v1.2.0）
+
+一般 Ctrl+C 維持 1.1.15：`Frame::Files`（128 MB／200 檔）與 `Frame::Tree`（128 MB／
+5,000 項）。只有右鍵或 SendTo 的「以 LAN-KVM 傳送」會走串流：
+
+1. Explorer／SendTo 執行 `lankvm-app.exe --send-to <paths>`。
+2. 該 process POST `{"paths":[...]}` 到 `127.0.0.1:45880/api/send-tree`，然後結束。
+3. 常駐 app 將 paths 放入 `EXPLICIT_SEND`；350 ms 內的多次 verb 呼叫會合併。
+4. 剪貼簿 writer 迴圈取出後直接呼叫 `send_tree_stream`（不經 clipboard watcher）。
+5. 接收端 `TreeImport` 寫入 bundle，`TreeEnd` 後發佈剪貼簿；兩端顯示進度視窗。
+6. 650 MB 單檔、整個資料夾、多選都走同一條路徑；上限 16 GB／200,000 項。
+
+Bundle 清理：
+
+- `CURRENT_BUNDLE` 記錄目前剪貼簿引用的 bundle。
+- 新 bundle 成功發佈後，`finalize_bundle` 刪除舊的；剪貼簿換成文字／圖片時
+  `release_bundle` 刪除；程式啟動時 `cleanup_clipboard_on_start` 清空。
+- 進行中的 bundle 有 `.lankvm-partial`；`cleanup_clipboard_dirs` 會保留進行中的，
+  只刪超過一小時的殘留。
+- 串流固定 1 MiB chunk，記憶體不隨檔案大小累積。
+
 ---
 
 ## 2. 控制端游標隱藏

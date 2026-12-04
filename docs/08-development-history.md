@@ -687,3 +687,31 @@ log 是在約 1.0 GB 時收集的，當時傳送尚未完成，所以貼上仍�
 - 保留系統匣通知（512 MB 以上）與 `--progress-test` 診斷參數
 
 詳細見 `docs/release-notes-v1.1.18.md`。
+
+---
+
+## 28. 2026-12-04：1.2.0 明確「以 LAN-KVM 傳送」
+
+需求：一般複製／貼上不要改，也不要在本機複製資料夾時自動傳幾 GB；另外提供一個明確的
+「以 LAN-KVM 傳送」動作，只有按下它才走串流。
+
+Windows 限制（本機實測）：
+
+- Explorer 貼上時只給剪貼簿 owner 約 1 秒渲染 `CF_HDROP`；延遲 1 秒可貼，3 秒以上失敗。
+- Explorer 貼上不吃 `FileGroupDescriptorW` + `FileContents` 虛擬檔案，只會建立空目錄。
+- 因此「貼上才下載」需要 WinFsp 虛擬磁碟或 SMB 分享；這一版改走「明確傳送」，避開
+  兩者的系統改動。
+
+1.2.0：
+
+- 一般剪貼簿維持 1.1.15 行為（128 MB／200 檔、目錄 128 MB／5,000 項）
+- 新增右鍵「以 LAN-KVM 傳送」與「傳送到 → LAN-KVM」
+- `lankvm-app.exe --send-to <paths>` 透過 `POST /api/send-tree` 轉給常駐 app
+- 350 ms 內的多次 verb 呼叫合併成一次
+- 明確傳送使用 1.1.17 串流（16 GB／200,000 項），650 MB 單檔可傳
+- 兩端顯示 1.1.18 進度視窗，接收端完成才發佈剪貼簿
+- 只保留目前剪貼簿 bundle；剪貼簿換內容或啟動時刪除舊 bundle，`.lankvm-partial`
+  保護進行中的傳輸，超過一小時的殘留會清除
+- 串流固定 1 MiB chunk，記憶體不隨檔案大小成長
+
+詳細見 `docs/release-notes-v1.2.0.md`。

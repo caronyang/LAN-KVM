@@ -84,6 +84,15 @@ static LAST_APPLIED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 /// after our drop list is written; without this the local writer would send the
 /// whole tree straight back. A re-copy after the short window is unaffected.
 static LAST_TREE_APPLIED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The bundle currently referenced by the clipboard. Older bundles are removed
+/// as soon as the clipboard moves on, so repeated copies do not accumulate
+/// temporary files on disk.
+static CURRENT_BUNDLE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Paths queued by the explicit "Send with LAN-KVM" action. The value holds the
+/// batch and the earliest time it may be sent (a short coalescing window).
+static EXPLICIT_SEND: Mutex<Option<(Vec<PathBuf>, Instant)>> = Mutex::new(None);
+static LINK_READY: AtomicBool = AtomicBool::new(false);
+const BUNDLE_MARKER: &str = ".lankvm-partial";
 const REANNOUNCE_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -193,7 +202,45 @@ fn percent(done: u64, total: u64) -> u32 {
 }
 
 pub fn start(app: Arc<App>) {
+    // Any bundle left by a previous process is stale: the clipboard data was
+    // owned by that process. Reclaim the disk before starting the link.
+    cleanup_clipboard_on_start(&config_dir().join("clipboard"));
     thread::spawn(move || supervisor(app));
+}
+
+/// Requests an explicit "Send with LAN-KVM" transfer. Multiple invocations
+/// within a short window are coalesced, because a classic Explorer verb is
+/// invoked once per selected item.
+pub fn request_send(paths: Vec<PathBuf>) -> Result<()> {
+    if paths.is_empty() {
+        bail!("no paths selected");
+    }
+    if !LINK_READY.load(Ordering::SeqCst) {
+        bail!("clipboard link is not connected");
+    }
+    let mut guard = EXPLICIT_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some((pending, _)) => pending.extend(paths),
+        None => *guard = Some((paths, Instant::now() + Duration::from_millis(350))),
+    }
+    Ok(())
+}
+
+fn take_explicit_send() -> Option<Vec<PathBuf>> {
+    let mut guard = EXPLICIT_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some((_, ready_at)) if Instant::now() >= *ready_at => guard.take().map(|(paths, _)| paths),
+        _ => None,
+    }
+}
+
+struct LinkReadyGuard;
+
+impl Drop for LinkReadyGuard {
+    fn drop(&mut self) {
+        LINK_READY.store(false, Ordering::SeqCst);
+        *EXPLICIT_SEND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// Decides which side of the link this machine is and starts the matching
@@ -334,6 +381,8 @@ fn handshake(app: &Arc<App>, stream: &mut TcpStream) -> Result<()> {
 
 fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Result<()> {
     let gen = CONN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    LINK_READY.store(true, Ordering::SeqCst);
+    let _link_ready = LinkReadyGuard;
     let alive = Arc::new(AtomicBool::new(true));
     let watcher = Arc::new(Mutex::new(ClipboardWatcher::new()));
 
@@ -362,14 +411,14 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
                         if tree_failed {
                             crate::tray::notify(
                                 &reader_app,
-                                "資料夾接收失敗，詳情請看紀錄",
-                                "Folder receive failed; see logs",
+                                "接收失敗，詳情請看紀錄",
+                                "Receive failed; see logs",
                             );
                             crate::progress::fail(
                                 if is_zh(&reader_app) {
-                                    "資料夾接收失敗"
+                                    "接收失敗"
                                 } else {
-                                    "Folder receive failed"
+                                    "Receive failed"
                                 },
                                 if is_zh(&reader_app) {
                                     "詳情請看 app.log"
@@ -416,6 +465,40 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
     loop {
         if !alive.load(Ordering::SeqCst) || CONN_GEN.load(Ordering::SeqCst) != gen {
             break;
+        }
+
+        // Explicit "Send with LAN-KVM" requests bypass the normal clipboard
+        // watcher and the 128 MB legacy limits.
+        if let Some(paths) = take_explicit_send() {
+            app.log(format!("LAN-KVM send: {} selected item(s)", paths.len()));
+            let before = Instant::now()
+                .checked_sub(TREE_DEDUPE_WINDOW)
+                .unwrap_or_else(Instant::now);
+            match send_tree_stream(&app, &mut stream, &paths, 0, before) {
+                Ok(_) => {}
+                Err(err) => {
+                    app.log(format!("LAN-KVM send failed: {err:#}"));
+                    crate::tray::notify(
+                        &app,
+                        "LAN-KVM 傳送失敗，詳情請看紀錄",
+                        "LAN-KVM send failed; see logs",
+                    );
+                    crate::progress::fail(
+                        if is_zh(&app) {
+                            "傳送失敗"
+                        } else {
+                            "Send failed"
+                        },
+                        if is_zh(&app) {
+                            "詳情請看 app.log"
+                        } else {
+                            "See app.log for details"
+                        },
+                    );
+                }
+            }
+            last_sent = Instant::now();
+            continue;
         }
 
         // Do not consume the sequence change while our own apply is in flight.
@@ -522,9 +605,10 @@ fn current_clipboard() -> Option<ClipboardContent> {
         })
 }
 
-/// Sends one clipboard snapshot. Directory selections use the chunked tree
-/// protocol; everything else stays a single postcard frame. `None` means the
-/// snapshot was suppressed as an echo or duplicate and nothing was written.
+/// Sends one clipboard snapshot using the normal (v1.1.15) behaviour: text,
+/// images, rich formats, flat files and the legacy `Tree` frame. The chunked
+/// stream is only used by the explicit "Send with LAN-KVM" action, so copying
+/// a folder locally never starts a multi-GB transfer.
 fn send_content(
     app: &Arc<App>,
     stream: &mut TcpStream,
@@ -533,48 +617,23 @@ fn send_content(
     last_sent_at: Instant,
     initial: bool,
 ) -> Result<Option<u64>> {
+    // If the local clipboard no longer points at the received bundle, its
+    // temporary files are no longer needed. This keeps disk usage bounded to
+    // one bundle instead of growing with every copy.
+    release_bundle_if_moved(content);
+
     if let ClipboardContent::Files(paths) = content {
-        let has_directory = paths.iter().any(|path| {
-            fs::symlink_metadata(path)
-                .map(|meta| meta.is_dir())
-                .unwrap_or(false)
-        });
-        if has_directory {
-            if initial {
-                // Do not replay a folder that we received ourselves when the
-                // link reconnects; a multi-GB bundle would otherwise cross the
-                // wire again on every reconnect.
-                let bundle = config_dir().join("clipboard");
-                if !paths.is_empty() && paths.iter().all(|path| path.starts_with(&bundle)) {
-                    return Ok(None);
-                }
-            }
-            if !initial && recently_applied_tree() {
+        if initial {
+            // Do not replay a folder that we received ourselves when the link
+            // reconnects.
+            let bundle = config_dir().join("clipboard");
+            if !paths.is_empty() && paths.iter().all(|path| path.starts_with(&bundle)) {
                 return Ok(None);
             }
-            return match send_tree_stream(app, stream, paths, last_sent_fp, last_sent_at) {
-                Ok(fingerprint) => Ok(fingerprint),
-                Err(err) => {
-                    crate::tray::notify(
-                        app,
-                        "資料夾未傳送，詳情請看紀錄",
-                        "Folder not sent; see logs",
-                    );
-                    crate::progress::fail(
-                        if is_zh(app) {
-                            "資料夾未傳送"
-                        } else {
-                            "Folder not sent"
-                        },
-                        if is_zh(app) {
-                            "詳情請看 app.log"
-                        } else {
-                            "See app.log for details"
-                        },
-                    );
-                    Err(err)
-                }
-            };
+        } else if recently_applied_tree() {
+            // The file/folder clipboard change came from our own apply (the
+            // streamed bundle); do not echo it back as a new transfer.
+            return Ok(None);
         }
     }
 
@@ -622,11 +681,7 @@ fn send_tree_stream(
     let zh = is_zh(app);
     if total >= TREE_UI_THRESHOLD {
         crate::progress::show(
-            if zh {
-                "正在傳送資料夾"
-            } else {
-                "Sending folder"
-            },
+            if zh { "正在傳送" } else { "Sending" },
             &if zh {
                 format!("{:.1} GB · 接收端完成後會再通知", gb(total))
             } else {
@@ -703,11 +758,7 @@ fn send_tree_stream(
     ));
     if total >= TREE_UI_THRESHOLD {
         crate::progress::done(
-            if zh {
-                "資料夾已傳送"
-            } else {
-                "Folder sent"
-            },
+            if zh { "傳送完成" } else { "Send complete" },
             if zh {
                 "等待接收端寫入完成"
             } else {
@@ -1256,6 +1307,10 @@ fn publish(
                     *LAST_TREE_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(Instant::now());
                 }
+                match file_dir {
+                    Some(dir) => finalize_bundle(dir),
+                    None => release_bundle(),
+                }
                 let timing = elapsed
                     .map(|elapsed| format!(" (applied in {:.1}s)", elapsed.as_secs_f64()))
                     .unwrap_or_default();
@@ -1276,6 +1331,11 @@ fn publish(
                 last_err = Some(err);
                 thread::sleep(Duration::from_millis(80));
             }
+        }
+    }
+    if let Some(dir) = file_dir {
+        if bundle_marker(dir).exists() {
+            let _ = fs::remove_dir_all(dir);
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("write clipboard failed")))
@@ -1318,6 +1378,7 @@ impl TreeImport {
         cleanup_clipboard_dirs(&base);
         let dir = base.join(now_ms().to_string());
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        mark_bundle_partial(&dir);
 
         let mut pending = std::collections::VecDeque::new();
         let mut roots: Vec<PathBuf> = Vec::new();
@@ -1368,11 +1429,7 @@ impl TreeImport {
         if manifest.total_bytes >= TREE_UI_THRESHOLD {
             let zh = is_zh(app);
             crate::progress::show(
-                if zh {
-                    "正在接收資料夾"
-                } else {
-                    "Receiving folder"
-                },
+                if zh { "正在接收" } else { "Receiving" },
                 &if zh {
                     format!("{:.1} GB · 完成後可以貼上", gb(manifest.total_bytes))
                 } else {
@@ -1492,9 +1549,9 @@ impl TreeImport {
             let zh = is_zh(app);
             crate::progress::done(
                 if zh {
-                    "資料夾已接收"
+                    "接收完成"
                 } else {
-                    "Folder received"
+                    "Receive complete"
                 },
                 if zh {
                     "現在可以貼上了"
@@ -1506,8 +1563,8 @@ impl TreeImport {
         if self.total >= TREE_PROGRESS_STEP {
             crate::tray::notify(
                 app,
-                "資料夾已接收，可以貼上了",
-                "Folder received; Paste is ready",
+                "接收完成，可以貼上了",
+                "Receive complete; Paste is ready",
             );
         }
         Ok(())
@@ -1518,11 +1575,7 @@ impl TreeImport {
         if self.total >= TREE_UI_THRESHOLD {
             let zh = is_zh(app);
             crate::progress::fail(
-                if zh {
-                    "資料夾接收失敗"
-                } else {
-                    "Folder receive failed"
-                },
+                if zh { "接收失敗" } else { "Receive failed" },
                 if zh {
                     "詳情請看 app.log"
                 } else {
@@ -1667,6 +1720,7 @@ fn write_incoming_files(files: &[WireFile]) -> Result<(Vec<PathBuf>, PathBuf)> {
     cleanup_clipboard_dirs(&root);
     let dir = root.join(now_ms().to_string());
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    mark_bundle_partial(&dir);
 
     let mut paths = Vec::new();
     for (index, file) in files.iter().enumerate() {
@@ -1694,6 +1748,7 @@ fn write_incoming_tree(entries: &[WireEntry], root: &Path) -> Result<(Vec<PathBu
     cleanup_clipboard_dirs(root);
     let dir = root.join(now_ms().to_string());
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    mark_bundle_partial(&dir);
 
     let mut roots: Vec<PathBuf> = Vec::new();
     for entry in entries.iter().take(MAX_TREE_ENTRIES) {
@@ -1755,17 +1810,107 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
     }
 }
 
+fn bundle_marker(dir: &Path) -> PathBuf {
+    dir.join(BUNDLE_MARKER)
+}
+
+fn mark_bundle_partial(dir: &Path) {
+    let _ = fs::write(bundle_marker(dir), b"");
+}
+
+/// Marks a bundle as the clipboard's current source and removes the previous
+/// one. Only one completed bundle is kept at a time.
+fn finalize_bundle(dir: &Path) {
+    let _ = fs::remove_file(bundle_marker(dir));
+    let old = {
+        let mut guard = CURRENT_BUNDLE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(dir.to_path_buf())
+    };
+    if let Some(old) = old {
+        if old != dir {
+            let _ = fs::remove_dir_all(&old);
+        }
+    }
+}
+
+/// Drops the remembered bundle, if any. Called when the clipboard no longer
+/// points at it (text/image copied, peer sent different content, etc.).
+fn release_bundle() {
+    let old = CURRENT_BUNDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(old) = old {
+        let _ = fs::remove_dir_all(&old);
+    }
+}
+
+fn release_bundle_if_moved(content: &ClipboardContent) {
+    let keep = {
+        let current = CURRENT_BUNDLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match (current, content) {
+            (Some(bundle), ClipboardContent::Files(paths)) => {
+                !paths.is_empty() && paths.iter().all(|path| path.starts_with(&bundle))
+            }
+            (Some(_), _) => false,
+            (None, _) => true,
+        }
+    };
+    if !keep {
+        release_bundle();
+    }
+}
+
+/// Removes every bundle that is neither the clipboard's current source nor a
+/// recent in-progress transfer. Stale partials (a crashed transfer) are removed
+/// after an hour.
 fn cleanup_clipboard_dirs(root: &Path) {
+    let current = CURRENT_BUNDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let cutoff = now_ms().saturating_sub(2 * 24 * 60 * 60 * 1000);
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(stamp) = name.to_str().and_then(|s| s.parse::<u64>().ok()) else {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if stamp < cutoff {
+        if !meta.is_dir() {
+            continue;
+        }
+        if current.as_ref() == Some(&path) {
+            continue;
+        }
+        if bundle_marker(&path).exists() {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .map(|age| age > Duration::from_secs(3600))
+                .unwrap_or(true);
+            if stale {
+                let _ = fs::remove_dir_all(&path);
+            }
+        } else {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Called once before the clipboard link starts. Nothing can be in progress
+/// yet, and the previous process no longer owns the clipboard.
+fn cleanup_clipboard_on_start(root: &Path) {
+    *CURRENT_BUNDLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
             let _ = fs::remove_dir_all(entry.path());
         }
     }

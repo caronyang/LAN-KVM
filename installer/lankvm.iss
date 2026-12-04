@@ -16,7 +16,7 @@
 ;   * HKCU Run entry for the tray app
 
 #define AppName "LAN-KVM"
-#define AppVersion "1.1.18"
+#define AppVersion "1.2.0"
 #define AppPublisher "LAN-KVM"
 #define SourceDir "..\target\release"
 
@@ -24,7 +24,7 @@
 AppId={{8B0F6E1C-4A2B-4C57-9A3B-7E5D2C1F9A10}
 AppName={#AppName}
 AppVersion={#AppVersion}
-VersionInfoVersion=1.1.18.0
+VersionInfoVersion=1.2.0.0
 VersionInfoDescription=LAN-KVM Setup
 AppPublisher={#AppPublisher}
 AppPublisherURL=https://github.com/caronyang/LAN-KVM
@@ -33,7 +33,7 @@ DefaultDirName={autopf}\LAN-KVM
 DefaultGroupName=LAN-KVM
 DisableProgramGroupPage=yes
 OutputDir=..\dist-app
-OutputBaseFilename=LAN-KVM-Setup-1.1.18
+OutputBaseFilename=LAN-KVM-Setup-1.2.0
 SetupIconFile=..\assets\branding\icons\lankvm.ico
 UninstallDisplayIcon={app}\lankvm-app.exe
 UninstallDisplayName={#AppName} {#AppVersion}
@@ -46,6 +46,10 @@ PrivilegesRequired=admin
 CloseApplications=no
 RestartApplications=no
 SetupLogging=yes
+
+[CustomMessages]
+en.SendWithLAN=Send with LAN-KVM
+zh.SendWithLAN=以 LAN-KVM 傳送
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -64,12 +68,29 @@ Source: "config.txt"; DestDir: "{commonappdata}\LAN-KVM"; Flags: ignoreversion
 Name: "{autoprograms}\LAN-KVM"; Filename: "{app}\lankvm-app.exe"
 Name: "{autoprograms}\{cm:UninstallProgram,LAN-KVM}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\LAN-KVM"; Filename: "{app}\lankvm-app.exe"; Tasks: desktopicon
+; SendTo receives every selected path, so multi-select works without a COM
+; shell extension.
+Name: "{userappdata}\Microsoft\Windows\SendTo\LAN-KVM"; Filename: "{app}\lankvm-app.exe"; Parameters: "--send-to"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
     ValueName: "LAN-KVM"; ValueData: """{app}\lankvm-app.exe"" --silent"; Flags: uninsdeletevalue
 Root: HKLM; Subkey: "Software\LAN-KVM"; ValueType: string; ValueName: "InstallDir"; \
     ValueData: "{app}"; Flags: uninsdeletekey
+; Explicit "send now" actions. The classic verb is invoked once per selected
+; item; the app coalesces those calls into one transfer.
+Root: HKCR; Subkey: "Directory\shell\LANKVMSend"; ValueType: string; ValueName: ""; \
+    ValueData: "{cm:SendWithLAN}"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "Directory\shell\LANKVMSend"; ValueType: string; \
+    ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCR; Subkey: "Directory\shell\LANKVMSend\command"; ValueType: string; ValueName: ""; \
+    ValueData: """{app}\lankvm-app.exe"" --send-to ""%1"""; Flags: uninsdeletekey
+Root: HKCR; Subkey: "*\shell\LANKVMSend"; ValueType: string; ValueName: ""; \
+    ValueData: "{cm:SendWithLAN}"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "*\shell\LANKVMSend"; ValueType: string; \
+    ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCR; Subkey: "*\shell\LANKVMSend\command"; ValueType: string; ValueName: ""; \
+    ValueData: """{app}\lankvm-app.exe"" --send-to ""%1"""; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\lankvm-app.exe"; Parameters: "--silent"; \

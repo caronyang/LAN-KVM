@@ -240,6 +240,7 @@ Log：
 
 ```
 dist-app/
+  LAN-KVM-Setup-1.2.0.exe       2E8C14DF47DD8509157E8CADEBAAC1B2FFB28D2C7B48C48D8519B3FDEE051041
   LAN-KVM-Setup-1.1.18.exe      1281B1D5210A806557CFEB790D19FB5EAA3374F030F7516716F2BFDA10D80F76
   LAN-KVM-Setup-1.1.17.exe      1BD98DEBB1EC554D9D4B6F1E7A7D027F27299021E1D2E40A58C4DE2DF802F305
   LAN-KVM-Setup-1.1.16.exe      E5EAE954A2BED7197038FCB6A46A3265A8B20EA96EC99D39CC0D863A32836351
@@ -253,7 +254,7 @@ dist-app/
   README.txt
 ```
 
-> **`1.1.18` 是目前版本**（目錄傳送進度視窗，公開 release `v1.1.18`）。
+> **`1.2.0` 是目前版本**（明確的「以 LAN-KVM 傳送」；公開 release `v1.1.15` 仍是最後一個已發佈版本）。
 > `v1.0.0` 是首個公開發佈版。建置方式與安裝/解除安裝細節見
 > [`docs/14-bilingual-and-inno.md`](14-bilingual-and-inno.md)、
 > [`docs/15-latency-and-reconnect.md`](15-latency-and-reconnect.md)。
@@ -291,9 +292,10 @@ Get-FileHash $env:TEMP\lk-extract\*.exe
 8. **未實作多螢幕版面**：目前是單一左/右關係。
 9. **Windows 11 系統匣**：新圖示預設收在「^」；第一次要手動拖到工作列固定。這是 OS 行為，程式無法強制。
 10. **富格式剪貼簿（Excel 表格）需要兩台都是 1.1.14 以上**：舊版收到 `Rich` frame 會解碼失敗並寫 log，文字／圖片／檔案仍可同步。
-11. **目錄複製需要兩台都是 1.1.17 以上**：v1.1.17 使用 `TreeStart`／`TreeChunk`／`TreeEnd` 串流，舊版無法解碼；1.1.17 接收端仍可解碼 1.1.15／1.1.16 的舊 `Tree` frame。上限 16 GB／200,000 個項目、跳過 junction，且不保留屬性／ACL／時間戳記。
+11. **一般目錄複製維持 1.1.15 限制**：128 MB／200 個平面檔案、目錄 128 MB／5,000 個項目。只有「以 LAN-KVM 傳送」會走 `TreeStart`／`TreeChunk`／`TreeEnd` 串流；該動作需要兩台都是 1.2.0 以上，上限 16 GB／200,000 個項目、跳過 junction，且不保留屬性／ACL／時間戳記。1.2.0 接收端仍可解碼舊版的 `Tree` frame。
 12. **目錄貼上需要接收端是 1.1.16 以上**：1.1.15 只寫入裸 `CF_HDROP`，Windows 11 可能讓「貼上」反灰；1.1.16 改用 shell data object（`Shell IDList Array` 等）。
-13. **大型目錄需要等待**：接收端先寫入 `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是舊剪貼簿內容；1.1.18 起會在螢幕右下角顯示置頂進度視窗，完成時變成「資料夾已接收／現在可以貼上了」並發出提示音。
+13. **大型傳送需要等待**：接收端先寫入 `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是舊剪貼簿內容；1.1.18 起會在螢幕右下角顯示置頂進度視窗，完成時變成「資料夾已接收／現在可以貼上了」並發出提示音。
+14. **剪貼簿 bundle 只保留目前這一份**：剪貼簿換成文字、另一組檔案或下一次傳送時會刪除舊 bundle；程式啟動時也會清除上次留下的暫存。進行中的傳輸以 `.lankvm-partial` 標記保護，超過一小時的殘留半成品會刪除。
 
 ---
 
