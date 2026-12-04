@@ -211,7 +211,8 @@ mod tests {
         let src = dir.join("hello.txt");
         fs::write(&src, b"hello LAN-KVM").unwrap();
         let dest = dir.join("out");
-        let report = copy_files(&[src.clone()], &dest, &CopyOptions::default()).unwrap();
+        let report =
+            copy_files(std::slice::from_ref(&src), &dest, &CopyOptions::default()).unwrap();
         assert_eq!(report.files.len(), 1);
         assert_eq!(fs::read(dest.join("hello.txt")).unwrap(), b"hello LAN-KVM");
         assert_eq!(report.files[0].bytes, 13);

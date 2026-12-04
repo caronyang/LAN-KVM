@@ -155,10 +155,31 @@ Explorer 複製資料夾時，`CF_HDROP` 裡是目錄路徑。1.1.14 之前 `bui
 3. 跳過目錄 symlink／junction 與檔案 symlink（避免遞迴）；雲端檔案仍會讀取。
    深度上限 32、5,000 個項目、128 MB。
 4. 接收端逐段 sanitize，拒絕 `..`、磁碟機前綴與絕對路徑，寫入
-   `%LOCALAPPDATA%\LAN-KVM\clipboard\<時間>\` 後，以 CF_HDROP 指向根項目。
-5. 貼上時 Explorer 依 CF_HDROP 建立同樣的目錄樹；空目錄也會建立。
+   `%LOCALAPPDATA%\LAN-KVM\clipboard\<時間>\`。
+5. 以 shell data object（見 1.10）把 bundle 的根項目放進剪貼簿，Explorer 貼上時建立同樣的
+   目錄樹；空目錄也會建立。
 
 限制：不保留檔案屬性、ACL 與時間戳記；超過上限會傳送部分內容並寫 log。
+
+### 1.10 檔案／目錄剪貼簿的 shell data object（v1.1.16）
+
+1.1.15 只寫入裸 `CF_HDROP`。Windows 11 的 Explorer 在判斷「貼上」是否可用時，會看
+`Shell IDList Array` 等伴隨格式；若只複製目錄而沒有這些格式，貼上可能反灰。
+
+1.1.16 的 `write_files`：
+
+1. `OleInitialize`（若執行緒已有其他 apartment 則直接走 fallback）。
+2. `SHParseDisplayName(parent)` 取得父資料夾 PIDL，`SHGetDesktopFolder` +
+   `BindToObject` 取得 `IShellFolder`。
+3. 對每個項目用 `ParseDisplayName` 取得 child PIDL。
+4. `SHCreateDataObject(parent, children)` 建立 `IDataObject`。
+5. `OleSetClipboard` + `OleFlushClipboard`，讓剪貼簿在 LAN-KVM 放開後仍持有完整格式：
+   `DataObject`、`Shell IDList Array`、`CF_HDROP`、`FileName`／`FileNameW`、
+   `Ole Private Data`。
+6. 任何一步失敗就退回舊路徑：清空剪貼簿後寫 `CF_HDROP`。
+
+限制：所有項目必須共用同一個父資料夾（LAN-KVM 的 bundle 根目錄符合此條件）；
+空清單會被拒絕。接收 log 會附上實際寫入的格式清單。
 
 ---
 

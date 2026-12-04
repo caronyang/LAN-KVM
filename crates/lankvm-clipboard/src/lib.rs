@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,111 @@ pub fn read_files() -> Result<Vec<PathBuf>> {
 
 #[cfg(windows)]
 pub fn write_files(paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        bail!("cannot write an empty file list to the clipboard");
+    }
+    // Explorer publishes a shell data object when the user copies files, not
+    // just CF_HDROP. Windows 11 is stricter about a bare CF_HDROP containing
+    // directories: the clipboard looks populated but Explorer leaves Paste
+    // greyed out. Build the same shell data object (CF_HDROP + Shell IDList
+    // Array + Preferred DropEffect) and let OLE own the clipboard. Fall back to
+    // the plain drop list if OLE is unavailable in this thread.
+    match write_files_shell(paths) {
+        Ok(()) => Ok(()),
+        Err(_) => write_files_dropfiles(paths),
+    }
+}
+
+#[cfg(windows)]
+fn write_files_shell(paths: &[PathBuf]) -> Result<()> {
+    use std::ptr;
+
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IDataObject};
+    use windows::Win32::System::Ole::{
+        OleFlushClipboard, OleInitialize, OleSetClipboard, OleUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        IShellFolder, SHCreateDataObject, SHGetDesktopFolder, SHParseDisplayName,
+    };
+
+    struct OleGuard(bool);
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { OleUninitialize() };
+            }
+        }
+    }
+
+    struct Pidl(*mut ITEMIDLIST);
+    impl Drop for Pidl {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0.cast())) };
+            }
+        }
+    }
+
+    let first = paths.first().context("no files to write")?;
+    let parent = first.parent().context("clipboard path has no parent")?;
+    if paths
+        .iter()
+        .any(|path| path.parent().map(|p| p != parent).unwrap_or(true))
+    {
+        bail!("clipboard files must share one parent folder");
+    }
+
+    // OLE clipboard data objects live on an STA. If the thread already has a
+    // different apartment, skip to the CF_HDROP fallback instead of failing.
+    let _ole = OleGuard(unsafe { OleInitialize(None) }.is_ok());
+
+    let parent_wide = HSTRING::from(parent.as_os_str());
+    let mut parent_raw: *mut ITEMIDLIST = ptr::null_mut();
+    unsafe { SHParseDisplayName(&parent_wide, None::<&IBindCtx>, &mut parent_raw, 0, None) }
+        .context("parse clipboard parent folder")?;
+    let parent_pidl = Pidl(parent_raw);
+
+    let desktop = unsafe { SHGetDesktopFolder() }.context("open shell desktop")?;
+    let folder: IShellFolder = unsafe { desktop.BindToObject(parent_pidl.0, None::<&IBindCtx>) }
+        .context("bind clipboard parent folder")?;
+
+    let mut children: Vec<Pidl> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path
+            .file_name()
+            .with_context(|| format!("clipboard item has no name: {}", path.display()))?;
+        let name = HSTRING::from(name);
+        let mut child: *mut ITEMIDLIST = ptr::null_mut();
+        unsafe {
+            folder.ParseDisplayName(
+                HWND(ptr::null_mut()),
+                None::<&IBindCtx>,
+                &name,
+                None,
+                &mut child,
+                ptr::null_mut(),
+            )
+        }
+        .with_context(|| format!("parse clipboard item {}", path.display()))?;
+        children.push(Pidl(child));
+    }
+
+    let child_ptrs: Vec<*const ITEMIDLIST> =
+        children.iter().map(|pidl| pidl.0.cast_const()).collect();
+    let data: IDataObject =
+        unsafe { SHCreateDataObject(Some(parent_pidl.0), Some(&child_ptrs), None::<&IDataObject>) }
+            .context("create clipboard shell data object")?;
+
+    unsafe { OleSetClipboard(&data) }.context("set OLE clipboard")?;
+    unsafe { OleFlushClipboard() }.context("flush OLE clipboard")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_files_dropfiles(paths: &[PathBuf]) -> Result<()> {
     use clipboard_win::{empty, formats, Clipboard, Setter};
     let strings: Vec<String> = paths
         .iter()
@@ -170,6 +275,17 @@ fn has_bitmap() -> bool {
     false
 }
 
+/// Names of the formats currently on the clipboard, for diagnostics.
+#[cfg(windows)]
+pub fn format_names() -> Vec<String> {
+    win_clipboard::format_names()
+}
+
+#[cfg(not(windows))]
+pub fn format_names() -> Vec<String> {
+    Vec::new()
+}
+
 /// Reads every supported rich format plus the plain-text fallback in one
 /// clipboard open. `None` when the clipboard has no rich format.
 #[cfg(windows)]
@@ -204,8 +320,9 @@ mod win_clipboard {
 
     use anyhow::{anyhow, bail, Result};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -430,6 +547,42 @@ mod win_clipboard {
             }
         }
         Ok(())
+    }
+
+    /// Names of the formats currently on the clipboard, for logs. Opening the
+    /// clipboard read-only is enough; nothing is changed.
+    pub fn format_names() -> Vec<String> {
+        let Ok(_guard) = ClipboardGuard::acquire() else {
+            return vec!["<clipboard busy>".to_string()];
+        };
+        let mut names = Vec::new();
+        let mut format = 0u32;
+        loop {
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
+            }
+            let mut buffer = [0u16; 256];
+            let len = unsafe {
+                GetClipboardFormatNameW(format, buffer.as_mut_ptr(), buffer.len() as i32)
+            };
+            let name = if len > 0 {
+                String::from_utf16_lossy(&buffer[..len as usize])
+            } else {
+                match format {
+                    1 => "CF_TEXT",
+                    2 => "CF_BITMAP",
+                    8 => "CF_DIB",
+                    13 => "CF_UNICODETEXT",
+                    15 => "CF_HDROP",
+                    17 => "CF_DIBV5",
+                    _ => "CF_UNKNOWN",
+                }
+                .to_string()
+            };
+            names.push(name);
+        }
+        names
     }
 
     #[cfg(test)]

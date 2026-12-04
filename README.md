@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.15-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.16-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,18 +12,21 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.1.15 — folder clipboard.** Verified on two Windows 11 machines on a
+> **Status: v1.1.16 — folder paste fix.** Verified on two Windows 11 machines on a
 > wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and bidirectional
 > clipboard for text, tables, screenshots, files and folders.
 >
-> v1.1.15 lets a copied folder travel with its internal layout: subfolders (including empty
-> ones) and relative paths are preserved, and the peer pastes the same tree instead of nothing.
+> v1.1.16 puts received files and folders on the clipboard the same way Explorer does: as a
+> shell data object carrying `CF_HDROP`, `Shell IDList Array` and `FileNameW`. Windows 11 can
+> keep Paste greyed out for a directory when only a bare drop list is present; the shell object
+> makes Paste available and keeps the same tree. v1.1.15 lets a copied folder travel with its
+> internal layout: subfolders (including empty ones) and relative paths are preserved.
 > v1.1.14 carries rich clipboard formats (HTML, RTF and Excel XML) next to the plain text, so a
 > range copied in Excel pastes as a formatted table — borders, fills, number formats and merged
 > cells included. v1.1.13 fixed the return edge going unresponsive after operating on the peer
-> for a while; the client now counts only the push at the entry edge. v1.1.12 moved the pointer
-> before showing it and confirmed the return height; v1.1.10 made it return at the exit height
-> and fixed edge switching after a display-mode change; v1.1.9 fixed the boot-time service crash.
+> for a while; v1.1.12 moved the pointer before showing it and confirmed the return height;
+> v1.1.10 made it return at the exit height and fixed edge switching after a display-mode
+> change; v1.1.9 fixed the boot-time service crash.
 
 ---
 
@@ -61,7 +64,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.1.15.exe
+LAN-KVM-Setup-1.1.16.exe
 ```
 
 Run it (UAC → Yes), choose English or 繁體中文, then:
@@ -77,7 +80,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment:
 
 ```powershell
-LAN-KVM-Setup-1.1.15.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.1.16.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -112,7 +115,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.15.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.16.exe
 ```
 
 Local checks:
@@ -142,6 +145,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.13](docs/release-notes-v1.1.13.md)
 - [Release notes v1.1.14](docs/release-notes-v1.1.14.md)
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
+- [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
@@ -160,6 +164,8 @@ Most documents are written in Traditional Chinese.
 - **Folder copy needs v1.1.15+ on both machines** — older peers drop the tree frame; copy the
   folder's files instead. Folder copies are capped at 5,000 entries / 128 MB and skip directory
   junctions. File attributes, ACLs and timestamps are not preserved.
+- **Folder paste needs v1.1.16 on the receiving machine** — v1.1.15 receives the tree but writes
+  only a bare `CF_HDROP`, which Windows 11 may leave with Paste greyed out.
 - **Multi-monitor / mixed DPI** is not verified yet.
 - Tray icons on Windows 11 may be hidden behind `^`; drag it out once.
 

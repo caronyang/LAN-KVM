@@ -828,10 +828,14 @@ fn apply_frame(app: &Arc<App>, watcher: &Arc<Mutex<ClipboardWatcher>>, bytes: &[
                     .unwrap_or_else(|e| e.into_inner())
                     .acknowledge();
                 match &file_dir {
-                    Some(dir) => app.log(format!(
-                        "clipboard received: {summary} -> {}",
-                        dir.display()
-                    )),
+                    Some(dir) => {
+                        let formats = lankvm_clipboard::format_names();
+                        app.log(format!(
+                            "clipboard received: {summary} -> {} [{}]",
+                            dir.display(),
+                            formats.join(", ")
+                        ))
+                    }
                     None => app.log(format!("clipboard received: {summary}")),
                 }
                 return Ok(());

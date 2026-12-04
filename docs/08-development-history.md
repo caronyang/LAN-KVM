@@ -605,3 +605,30 @@ log 顯示 78 次切換全部都有對應的 Release（`b`、`flags=0x100`），
 影響。兩台都要 1.1.15 才能複製目錄。
 
 詳細見 `docs/release-notes-v1.1.15.md`。
+
+---
+
+## 25. 2026-12-04：1.1.16 目錄貼上修正
+
+使用者回報：1.1.15 在 B 複製目錄後，A 端的 Explorer「貼上」反灰。A 端 log 已確認收到
+`tree` frame、成功解碼並寫入 `%LOCALAPPDATA%\LAN-KVM\clipboard\<時間>\`，所以問題不在
+傳輸或解碼，而在剪貼簿內容本身。
+
+根因：1.1.15 接收端只寫入裸 `CF_HDROP`。Windows 11 的 Explorer 在決定「貼上」是否可用時
+會參考一起提供的 shell 格式（`Shell IDList Array` 等）；只有 `CF_HDROP`、且內容是目錄時，
+即使路徑存在，選單仍可能保持停用。
+
+1.1.16 修正：
+
+- `write_files` 改走 `SHCreateDataObject` + `OleSetClipboard` + `OleFlushClipboard`，
+  產生與 Explorer 自己複製相同的 `DataObject`、`Shell IDList Array`、`CF_HDROP`、
+  `FileName`／`FileNameW` 與 `Ole Private Data`
+- flush 後放開 OLE，剪貼簿仍可正常貼上
+- 執行緒沒有可用 OLE apartment 時，退回原本清空後寫 `CF_HDROP` 的路徑
+- 空清單直接拒絕，不再留下空剪貼簿
+- 接收 log 附加實際寫入的格式清單，方便回報時判斷
+
+本機以 `clipboard-files` 驗證格式清單，並透過 Explorer 的 Paste verb 貼出完整目錄樹
+（含空子目錄）；單一檔案路徑仍正常。
+
+詳細見 `docs/release-notes-v1.1.16.md`。

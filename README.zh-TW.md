@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.15-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.16-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,15 +11,18 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.1.15（目錄剪貼簿）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.1.16（目錄貼上修正）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
-> v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留，貼到另一台會建立
-> 同樣的目錄樹，而不是完全沒反應。v1.1.14 會在純文字之外一併傳送富格式（HTML、RTF、Excel
-> XML），所以在 Excel 框選的表格，貼到另一台仍是有框線、填色、數字格式與合併儲存格的表格。
-> v1.1.13 修正「在被控端操作一段時間後，推邊界回不去、要試很多次」；v1.1.12 改成先移動再
-> 顯示游標並確認回程高度；v1.1.10 讓游標回到離開高度、修正顯示模式改變後邊界失效；
-> v1.1.9 修正開機時 service 的 `Instant` underflow panic。
+> v1.1.16 改用和 Explorer 相同的方式把收到的檔案／目錄放進剪貼簿：shell data object，
+> 同時帶 `CF_HDROP`、`Shell IDList Array` 與 `FileNameW`。Windows 11 對於只有裸
+> `CF_HDROP` 的目錄，可能讓「貼上」保持反灰；shell data object 會讓貼上恢復可用，
+> 目錄樹也維持不變。v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留。
+> v1.1.14 會在純文字之外一併傳送富格式（HTML、RTF、Excel XML），所以在 Excel 框選的表格，
+> 貼到另一台仍是有框線、填色、數字格式與合併儲存格的表格。v1.1.13 修正「在被控端操作
+> 一段時間後，推邊界回不去、要試很多次」；v1.1.12 改成先移動再顯示游標並確認回程高度；
+> v1.1.10 讓游標回到離開高度、修正顯示模式改變後邊界失效；v1.1.9 修正開機時 service 的
+> `Instant` underflow panic。
 
 ---
 
@@ -55,7 +58,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.1.15.exe
+LAN-KVM-Setup-1.1.16.exe
 ```
 
 執行（UAC 按「是」），選 English 或 繁體中文，然後：
@@ -71,7 +74,7 @@ LAN-KVM-Setup-1.1.15.exe
 IT 大量部署可用無聲安裝：
 
 ```powershell
-LAN-KVM-Setup-1.1.15.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.1.16.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -105,7 +108,7 @@ LAN-KVM-Setup-1.1.15.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.15.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.16.exe
 ```
 
 本機檢查：
@@ -135,6 +138,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.13](docs/release-notes-v1.1.13.md)
 - [Release notes v1.1.14](docs/release-notes-v1.1.14.md)
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
+- [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 
@@ -151,6 +155,8 @@ cargo build -p lankvm-devtools
 - **目錄複製需要兩台都是 v1.1.15 以上**：舊版會丟棄 tree frame；可改為複製目錄內的檔案。
   目錄上限 5,000 個項目／128 MB，會跳過目錄 junction／symlink，且不保留檔案屬性、
   ACL 與時間戳記。
+- **目錄貼上需要接收端是 v1.1.16 以上**：v1.1.15 收得到 tree，但只寫入裸 `CF_HDROP`，
+  Windows 11 可能讓「貼上」反灰。
 - **多螢幕／混合 DPI** 尚未實機驗收。
 - Windows 11 的托盤圖示可能收在 `^` 裡，第一次請拖到工作列固定。
 
