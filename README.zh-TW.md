@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.16-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.17-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,13 +11,15 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.1.16（目錄貼上修正）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.1.17（目錄串流傳送）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
+> v1.1.17 改用分塊串流傳送目錄，不再把整個目錄塞進一個記憶體 frame，因此 GB 級目錄也能
+> 傳送，沒有舊版 128 MB 上限。先掃描manifest，再以每塊 1 MiB 串流檔案；接收端要收到最後
+> 一個位元組才更新剪貼簿，所以不會貼到殘缺的目錄。完成時系統匣會顯示「資料夾已接收」。
 > v1.1.16 改用和 Explorer 相同的方式把收到的檔案／目錄放進剪貼簿：shell data object，
-> 同時帶 `CF_HDROP`、`Shell IDList Array` 與 `FileNameW`。Windows 11 對於只有裸
-> `CF_HDROP` 的目錄，可能讓「貼上」保持反灰；shell data object 會讓貼上恢復可用，
-> 目錄樹也維持不變。v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留。
+> 同時帶 `CF_HDROP`、`Shell IDList Array` 與 `FileNameW`，避免「貼上」反灰。
+> v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留。
 > v1.1.14 會在純文字之外一併傳送富格式（HTML、RTF、Excel XML），所以在 Excel 框選的表格，
 > 貼到另一台仍是有框線、填色、數字格式與合併儲存格的表格。v1.1.13 修正「在被控端操作
 > 一段時間後，推邊界回不去、要試很多次」；v1.1.12 改成先移動再顯示游標並確認回程高度；
@@ -139,6 +141,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.14](docs/release-notes-v1.1.14.md)
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
 - [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
+- [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 
@@ -152,10 +155,13 @@ cargo build -p lankvm-devtools
 - **剪貼簿需要兩台都登入**：登入畫面只支援鍵鼠。
 - **富格式剪貼簿需要兩台都是 v1.1.14 以上**：舊版仍可同步文字／圖片／檔案，但無法套用
   Excel／Word 的富格式 frame。
-- **目錄複製需要兩台都是 v1.1.15 以上**：舊版會丟棄 tree frame；可改為複製目錄內的檔案。
-  目錄上限 5,000 個項目／128 MB，會跳過目錄 junction／symlink，且不保留檔案屬性、
-  ACL 與時間戳記。
-- **目錄貼上需要接收端是 v1.1.16 以上**：v1.1.15 收得到 tree，但只寫入裸 `CF_HDROP`，
+- **目錄複製需要兩台都是 v1.1.17 以上**：v1.1.17 使用串流 frame，1.1.15／1.1.16
+  接收端無法解碼；1.1.17 接收端仍可接受舊版送出的整包 tree。串流目錄上限 16 GB／
+  200,000 個項目，會跳過目錄 junction／symlink，且不保留檔案屬性、ACL 與時間戳記。
+- **大型目錄要等「資料夾已接收」再貼上**：目錄會先寫到
+  `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是上一個剪貼簿內容。接收端需要足夠的
+  磁碟空間。
+- **目錄貼上需要接收端是 v1.1.16 以上**：v1.1.15 只寫入裸 `CF_HDROP`，
   Windows 11 可能讓「貼上」反灰。
 - **多螢幕／混合 DPI** 尚未實機驗收。
 - Windows 11 的托盤圖示可能收在 `^` 裡，第一次請拖到工作列固定。

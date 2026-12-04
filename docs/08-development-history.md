@@ -632,3 +632,32 @@ log 顯示 78 次切換全部都有對應的 Release（`b`、`flags=0x100`），
 （含空子目錄）；單一檔案路徑仍正常。
 
 詳細見 `docs/release-notes-v1.1.16.md`。
+
+---
+
+## 26. 2026-12-04：1.1.17 目錄串流傳送
+
+使用者回報 1.1.16 仍貼到舊內容。新的 log bundle 顯示 A 確實收到並套用了 tree frame
+（含 `DataObject`、`Shell IDList Array`、`CF_HDROP`），所以 1.1.16 的 shell 剪貼簿是
+正確的。真正的問題是：
+
+- 測試目錄 `D:\90_Develop\...\Rust重製` 是 3.37 GB／10,305 個檔案
+- 舊版 tree frame 上限 128 MB／5,000 個項目，只送出前 128 MB
+- 為了走完整棵樹，掃描花了約 30 秒並寫了 6,020 行跳過 log
+- 使用者在接收端套用完之前就貼上，看到的還是上一個剪貼簿（安裝檔）
+
+1.1.17 改成串流：
+
+- 新增 `Frame::TreeStart(TreeManifest)`、`TreeChunk(Vec<u8>)`、`TreeEnd`、
+  `TreeAbort(String)`，接在既有 tag 之後（6-9）
+- `TreeManifest` 只含路徑、目錄旗標與檔案大小；檔案內容以 1 MiB chunk 依序傳送
+- 接收端直接寫入 bundle，收到 `TreeEnd` 並驗證位元組數後才發佈剪貼簿；中斷會刪除半成品
+- 上限改為 16 GB／200,000 個項目、深度 32；不再因 128 MB 而默默送出殘缺目錄
+- 掃描只記錄前 10 個跳過項目，其餘以一行總結，避免大量 log 拖慢掃描
+- 120 秒內相同 manifest 不重送；剛套用的 tree 不會回送
+- 512 MB 以上完成時顯示系統匣通知；過大或失敗也會提示
+- 新增 TCP loopback 測試：含 2.5 MB 檔案（三個 chunk）的巢狀目錄可完整還原
+
+相容性：目錄複製需要兩台都是 1.1.17；1.1.17 接收端仍可解碼 1.1.15／1.1.16 的舊 tree。
+
+詳細見 `docs/release-notes-v1.1.17.md`。

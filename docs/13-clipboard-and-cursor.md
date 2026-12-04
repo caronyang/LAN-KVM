@@ -147,19 +147,19 @@ Excel 複製範圍時會同時提供 `CF_UNICODETEXT`、`HTML Format`、`Rich Te
 Explorer 複製資料夾時，`CF_HDROP` 裡是目錄路徑。1.1.14 之前 `build_frame` 會跳過所有
 非檔案項目，所以整個目錄複製不會有任何反應。
 
-現在的流程：
+1.1.15 的流程（1.1.17 起改走串流，見 1.11；`Frame::Tree` 只保留解碼舊版）：
 
 1. 選取中含目錄時改走 `Frame::Tree`，每個 `WireEntry { path, data }` 的 `path` 是相對於
    選取根的路徑，`data = None` 代表目錄。
 2. 掃描會保留子資料夾、空目錄與相對結構；同名根目錄自動加上 ` (2)`。
 3. 跳過目錄 symlink／junction 與檔案 symlink（避免遞迴）；雲端檔案仍會讀取。
-   深度上限 32、5,000 個項目、128 MB。
+   舊版上限 32 層、5,000 個項目、128 MB。
 4. 接收端逐段 sanitize，拒絕 `..`、磁碟機前綴與絕對路徑，寫入
    `%LOCALAPPDATA%\LAN-KVM\clipboard\<時間>\`。
 5. 以 shell data object（見 1.10）把 bundle 的根項目放進剪貼簿，Explorer 貼上時建立同樣的
    目錄樹；空目錄也會建立。
 
-限制：不保留檔案屬性、ACL 與時間戳記；超過上限會傳送部分內容並寫 log。
+限制：不保留檔案屬性、ACL 與時間戳記。舊版超過上限會傳送部分內容；1.1.17 不再這樣做。
 
 ### 1.10 檔案／目錄剪貼簿的 shell data object（v1.1.16）
 
@@ -180,6 +180,32 @@ Explorer 複製資料夾時，`CF_HDROP` 裡是目錄路徑。1.1.14 之前 `bui
 
 限制：所有項目必須共用同一個父資料夾（LAN-KVM 的 bundle 根目錄符合此條件）；
 空清單會被拒絕。接收 log 會附上實際寫入的格式清單。
+
+### 1.11 目錄串流（v1.1.17）
+
+1.1.16 以前整個目錄放在一個 `Frame::Tree`，受 128 MB／5,000 項目限制；超過就只送部分，
+而且掃描還會把整棵樹走完並逐筆寫 log。
+
+1.1.17 協定（tag 6-9）：
+
+1. `TreeStart(TreeManifest)`：`Vec<TreeMeta { path, dir, size }>` 與 `total_bytes`。
+   送出端只讀 metadata，不讀檔案內容。
+2. `TreeChunk(Vec<u8>)`：每個檔案以 1 MiB 分塊傳送，順序與 manifest 一致。
+3. `TreeEnd`：接收端比對已收位元組數與 manifest；不符就丟棄。
+4. `TreeAbort(String)`：送出端取消（例如檔案被鎖住或長度改變）。
+
+接收端流程：
+
+1. 收到 `TreeStart` 後建立 `%LOCALAPPDATA%\LAN-KVM\clipboard\<時間>\`，先建立所有目錄與
+   零位元組檔案，其餘檔案進入待寫佇列。
+2. `TreeChunk` 直接寫入目前檔案；一個 chunk 可以跨檔案邊界。
+3. `TreeEnd` 後驗證，再以 shell data object 發佈根項目。中途中斷或驗證失敗會刪除整個
+   bundle，不會留下可貼上的半成品。
+
+上限：16 GB、200,000 個項目、深度 32。送出端以 `path+size+mtime` 做 fingerprint，
+120 秒內相同內容不重送；接收端套用後 3 秒內不回送同一棵樹。掃描最多記錄 10 個跳過項目。
+
+大型目錄完成時系統匣會顯示通知；在通知出現前貼上仍是舊剪貼簿內容。
 
 ---
 

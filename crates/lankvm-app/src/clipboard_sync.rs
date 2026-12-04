@@ -44,6 +44,20 @@ const MAX_FILES: usize = 200;
 /// the limit is higher than the flat file limit but still bounded.
 const MAX_TREE_ENTRIES: usize = 5000;
 const MAX_TREE_DEPTH: usize = 32;
+/// Streamed folder transfers no longer have to fit one postcard frame. They
+/// are bounded by total bytes and entry count instead; memory stays flat
+/// because files travel as 1 MiB chunks.
+const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_STREAM_ENTRIES: usize = 200_000;
+const TREE_CHUNK: usize = 1024 * 1024;
+const TREE_PROGRESS_STEP: u64 = 512 * 1024 * 1024;
+/// Explorer can bump the clipboard sequence more than once for a single copy.
+/// Ignore an identical manifest inside this window instead of sending GBs
+/// twice.
+const TREE_DEDUPE_WINDOW: Duration = Duration::from_secs(120);
+/// Report only the first few skipped children; a huge folder can otherwise
+/// write thousands of log lines and slow the scan down.
+const MAX_SKIP_LOGS: usize = 10;
 /// Excel's HTML can be surprisingly large because it inlines style rules.
 const MAX_RICH_FORMAT: usize = 48 * 1024 * 1024;
 const MAX_RICH_TOTAL: usize = 64 * 1024 * 1024;
@@ -63,6 +77,10 @@ static SUPPRESSED_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
 /// or a clipboard viewer re-announcing the same content right after our write
 /// (a user re-copy later is not affected because the window is short).
 static LAST_APPLIED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+/// Time a folder was applied. Explorer can bump the clipboard sequence again
+/// after our drop list is written; without this the local writer would send the
+/// whole tree straight back. A re-copy after the short window is unaffected.
+static LAST_TREE_APPLIED: Mutex<Option<Instant>> = Mutex::new(None);
 const REANNOUNCE_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,6 +111,25 @@ struct WireEntry {
     data: Option<Vec<u8>>,
 }
 
+/// One planned item in a streamed folder transfer. Directories carry no
+/// payload; files announce their exact byte count so the receiver can write
+/// chunks straight to disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TreeMeta {
+    path: String,
+    dir: bool,
+    size: u64,
+}
+
+/// Sent once before the file chunks. The manifest is small (tens of bytes per
+/// entry) and lets the receiver pre-create every directory and detect a
+/// truncated transfer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TreeManifest {
+    entries: Vec<TreeMeta>,
+    total_bytes: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Frame {
     Ping,
@@ -110,9 +147,16 @@ enum Frame {
         text: String,
         formats: Vec<WireFormat>,
     },
-    /// Copied folder(s) with their internal layout preserved. Sent instead of
-    /// `Files` when the selection contains a directory.
+    /// Copied folder(s) with their internal layout preserved. Kept for
+    /// decoding frames from 1.1.15 / 1.1.16 peers; new peers always stream.
     Tree(Vec<WireEntry>),
+    /// Streamed folder transfer: manifest, then `TreeChunk` frames carrying the
+    /// file bytes in manifest order, then `TreeEnd`. Appended after `Tree`, so
+    /// older peers still decode tags 0-5 exactly as before.
+    TreeStart(TreeManifest),
+    TreeChunk(Vec<u8>),
+    TreeEnd,
+    TreeAbort(String),
 }
 
 fn now_ms() -> u64 {
@@ -277,19 +321,34 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
     let reader_alive = alive.clone();
     let reader_watcher = watcher.clone();
     let reader = thread::spawn(move || {
+        let mut import: Option<TreeImport> = None;
         loop {
             if CONN_GEN.load(Ordering::SeqCst) != gen {
                 break;
             }
             match read_frame(&mut reader_stream) {
                 Ok(bytes) => {
-                    if let Err(err) = apply_frame(&reader_app, &reader_watcher, &bytes) {
+                    if let Err(err) =
+                        handle_frame(&reader_app, &reader_watcher, &mut import, &bytes)
+                    {
+                        let tree_failed = import.is_some();
                         reader_app.log(format!("clipboard apply failed: {err:#}"));
+                        if tree_failed {
+                            crate::tray::notify(
+                                &reader_app,
+                                "資料夾接收失敗，詳情請看紀錄",
+                                "Folder receive failed; see logs",
+                            );
+                        }
+                        // Drop a half-written tree so the next frame is not
+                        // interpreted as another chunk.
+                        import = None;
                     }
                 }
                 Err(_) => break,
             }
         }
+        drop(import);
         reader_alive.store(false, Ordering::SeqCst);
     });
 
@@ -297,6 +356,7 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
 
     let mut last_sent = Instant::now();
     let mut last_sent_fp = 0u64;
+    let mut last_sent_at = Instant::now();
 
     if send_initial {
         if let Some(content) = current_clipboard() {
@@ -304,19 +364,17 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .acknowledge();
-            if let Ok(frame) = build_frame(&app, &content) {
-                last_sent_fp = frame_fingerprint(&frame);
-                if write_frame(&mut stream, &postcard::to_allocvec(&frame)?).is_ok() {
-                    app.log(format!(
-                        "clipboard sent (initial): {}",
-                        frame_summary(&frame)
-                    ));
+            match send_content(&app, &mut stream, &content, 0, Instant::now(), true) {
+                Ok(Some(fp)) => {
+                    last_sent_fp = fp;
+                    last_sent_at = Instant::now();
                 }
+                Ok(None) => {}
+                Err(err) => app.log(format!("clipboard skipped: {err:#}")),
             }
         }
     }
 
-    let mut last_sent_at = Instant::now();
     loop {
         if !alive.load(Ordering::SeqCst) || CONN_GEN.load(Ordering::SeqCst) != gen {
             break;
@@ -354,33 +412,20 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
                 thread::sleep(Duration::from_millis(60));
                 continue;
             }
-            match build_frame(&app, &content) {
-                Ok(frame) => {
-                    let fp = frame_fingerprint(&frame);
-                    if recently_applied(fp)
-                        || (fp == last_sent_fp && last_sent_at.elapsed() < REANNOUNCE_WINDOW)
-                    {
-                        watcher
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .acknowledge();
-                        thread::sleep(Duration::from_millis(60));
-                        continue;
-                    }
-                    match postcard::to_allocvec(&frame) {
-                        Ok(bytes) => {
-                            if let Err(err) = write_frame(&mut stream, &bytes) {
-                                app.log(format!("clipboard send failed: {err}"));
-                                break;
-                            }
-                            last_sent = Instant::now();
-                            last_sent_fp = fp;
-                            last_sent_at = Instant::now();
-                            app.log(format!("clipboard sent: {}", frame_summary(&frame)));
-                        }
-                        Err(err) => app.log(format!("clipboard encode failed: {err}")),
-                    }
+            match send_content(
+                &app,
+                &mut stream,
+                &content,
+                last_sent_fp,
+                last_sent_at,
+                false,
+            ) {
+                Ok(Some(fp)) => {
+                    last_sent = Instant::now();
+                    last_sent_fp = fp;
+                    last_sent_at = Instant::now();
                 }
+                Ok(None) => {}
                 Err(err) => app.log(format!("clipboard skipped: {err:#}")),
             }
         }
@@ -439,6 +484,159 @@ fn current_clipboard() -> Option<ClipboardContent> {
         })
 }
 
+/// Sends one clipboard snapshot. Directory selections use the chunked tree
+/// protocol; everything else stays a single postcard frame. `None` means the
+/// snapshot was suppressed as an echo or duplicate and nothing was written.
+fn send_content(
+    app: &Arc<App>,
+    stream: &mut TcpStream,
+    content: &ClipboardContent,
+    last_sent_fp: u64,
+    last_sent_at: Instant,
+    initial: bool,
+) -> Result<Option<u64>> {
+    if let ClipboardContent::Files(paths) = content {
+        let has_directory = paths.iter().any(|path| {
+            fs::symlink_metadata(path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        });
+        if has_directory {
+            if initial {
+                // Do not replay a folder that we received ourselves when the
+                // link reconnects; a multi-GB bundle would otherwise cross the
+                // wire again on every reconnect.
+                let bundle = config_dir().join("clipboard");
+                if !paths.is_empty() && paths.iter().all(|path| path.starts_with(&bundle)) {
+                    return Ok(None);
+                }
+            }
+            if !initial && recently_applied_tree() {
+                return Ok(None);
+            }
+            return match send_tree_stream(app, stream, paths, last_sent_fp, last_sent_at) {
+                Ok(fingerprint) => Ok(fingerprint),
+                Err(err) => {
+                    crate::tray::notify(
+                        app,
+                        "資料夾未傳送，詳情請看紀錄",
+                        "Folder not sent; see logs",
+                    );
+                    Err(err)
+                }
+            };
+        }
+    }
+
+    let frame = build_frame(app, content)?;
+    let fingerprint = frame_fingerprint(&frame);
+    if !initial
+        && (recently_applied(fingerprint)
+            || (fingerprint == last_sent_fp && last_sent_at.elapsed() < REANNOUNCE_WINDOW))
+    {
+        return Ok(None);
+    }
+    let bytes = postcard::to_allocvec(&frame)?;
+    write_frame(stream, &bytes).context("send clipboard frame")?;
+    app.log(format!(
+        "clipboard sent{}: {}",
+        if initial { " (initial)" } else { "" },
+        frame_summary(&frame)
+    ));
+    Ok(Some(fingerprint))
+}
+
+fn send_tree_stream(
+    app: &Arc<App>,
+    stream: &mut TcpStream,
+    paths: &[PathBuf],
+    last_sent_fp: u64,
+    last_sent_at: Instant,
+) -> Result<Option<u64>> {
+    let mut log = |message: String| app.log(message);
+    let scan = scan_tree(paths, &mut log)?;
+    if scan.fingerprint == last_sent_fp && last_sent_at.elapsed() < TREE_DEDUPE_WINDOW {
+        app.log(format!(
+            "clipboard tree: duplicate copy ignored ({})",
+            scan.summary()
+        ));
+        return Ok(None);
+    }
+
+    let summary = scan.summary();
+    let total = scan.manifest.total_bytes;
+    app.log(format!(
+        "clipboard tree: sending {summary} ({:.1} MB)",
+        total as f64 / (1024.0 * 1024.0)
+    ));
+    let started = Instant::now();
+    write_frame(
+        stream,
+        &postcard::to_allocvec(&Frame::TreeStart(scan.manifest))?,
+    )
+    .context("send clipboard tree manifest")?;
+
+    let mut sent = 0u64;
+    let mut reported = 0u64;
+    let mut buffer = vec![0u8; TREE_CHUNK];
+    for (path, size) in &scan.files {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) => {
+                abort_tree(stream, &format!("cannot read {}: {err}", path.display()));
+                bail!("read clipboard file {}: {err}", path.display());
+            }
+        };
+        let mut remaining = *size;
+        while remaining > 0 {
+            let want = remaining.min(TREE_CHUNK as u64) as usize;
+            let read = match file.read(&mut buffer[..want]) {
+                Ok(0) => {
+                    abort_tree(stream, &format!("file shrank: {}", path.display()));
+                    bail!("clipboard file shrank while sending: {}", path.display());
+                }
+                Ok(read) => read,
+                Err(err) => {
+                    abort_tree(stream, &format!("cannot read {}: {err}", path.display()));
+                    bail!("read clipboard file {}: {err}", path.display());
+                }
+            };
+            write_frame(
+                stream,
+                &postcard::to_allocvec(&Frame::TreeChunk(buffer[..read].to_vec()))?,
+            )
+            .context("send clipboard tree chunk")?;
+            remaining -= read as u64;
+            sent += read as u64;
+            if sent - reported >= TREE_PROGRESS_STEP {
+                reported = sent;
+                app.log(format!(
+                    "clipboard tree: sent {:.0}/{:.0} MB",
+                    sent as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                ));
+            }
+        }
+    }
+    if sent != total {
+        abort_tree(stream, "size mismatch");
+        bail!("clipboard tree size mismatch: manifest {total}, sent {sent}");
+    }
+    write_frame(stream, &postcard::to_allocvec(&Frame::TreeEnd)?)
+        .context("send clipboard tree end")?;
+    app.log(format!(
+        "clipboard sent: tree ({summary}) in {:.1}s",
+        started.elapsed().as_secs_f64()
+    ));
+    Ok(Some(scan.fingerprint))
+}
+
+fn abort_tree(stream: &mut TcpStream, reason: &str) {
+    if let Ok(bytes) = postcard::to_allocvec(&Frame::TreeAbort(reason.to_string())) {
+        let _ = write_frame(stream, &bytes);
+    }
+}
+
 fn build_frame(app: &Arc<App>, content: &ClipboardContent) -> Result<Frame> {
     Ok(match content {
         ClipboardContent::Text(text) => Frame::Text(text.clone()),
@@ -447,19 +645,7 @@ fn build_frame(app: &Arc<App>, content: &ClipboardContent) -> Result<Frame> {
             height: *height,
             png: png.clone(),
         },
-        ClipboardContent::Files(paths) => {
-            let has_directory = paths.iter().any(|path| {
-                fs::symlink_metadata(path)
-                    .map(|meta| meta.is_dir())
-                    .unwrap_or(false)
-            });
-            if has_directory {
-                let mut log = |message: String| app.log(message);
-                Frame::Tree(build_tree_entries(paths, &mut log)?)
-            } else {
-                build_file_frame(app, paths)?
-            }
-        }
+        ClipboardContent::Files(paths) => build_file_frame(app, paths)?,
         ClipboardContent::Rich { text, formats } => {
             let mut total = 0usize;
             let mut kept = Vec::new();
@@ -535,20 +721,85 @@ fn build_file_frame(app: &Arc<App>, paths: &[PathBuf]) -> Result<Frame> {
     Ok(Frame::Files(files))
 }
 
-/// Walks the selected directories (or files) into a flat list of relative
-/// entries. Reparse points are skipped so a junction cannot loop the scan.
-fn build_tree_entries(paths: &[PathBuf], log: &mut dyn FnMut(String)) -> Result<Vec<WireEntry>> {
+/// Result of planning a streamed folder transfer. `files` is in the same order
+/// as the manifest, so the receiver can consume chunks sequentially.
+struct TreeScan {
+    manifest: TreeManifest,
+    files: Vec<(PathBuf, u64)>,
+    fingerprint: u64,
+}
+
+impl TreeScan {
+    fn summary(&self) -> String {
+        let files = self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| !entry.dir)
+            .count();
+        let dirs = self.manifest.entries.len() - files;
+        format!(
+            "{files} files, {dirs} dirs, {} bytes",
+            self.manifest.total_bytes
+        )
+    }
+}
+
+/// Caps skip logging so a folder full of junctions or locked files cannot
+/// flood the log and slow the scan to a crawl.
+struct SkipLogger<'a> {
+    log: &'a mut dyn FnMut(String),
+    skipped: usize,
+    reported: usize,
+}
+
+impl<'a> SkipLogger<'a> {
+    fn new(log: &'a mut dyn FnMut(String)) -> Self {
+        Self {
+            log,
+            skipped: 0,
+            reported: 0,
+        }
+    }
+
+    fn skip(&mut self, message: String) {
+        self.skipped += 1;
+        if self.reported < MAX_SKIP_LOGS {
+            self.reported += 1;
+            (self.log)(message);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.skipped > self.reported {
+            (self.log)(format!(
+                "clipboard tree: {} more entries skipped (links, special files or unreadable)",
+                self.skipped - self.reported
+            ));
+        }
+    }
+}
+
+/// Walks the selection without reading file contents. The manifest must be
+/// complete before the first chunk, so an oversized folder fails before
+/// anything reaches the peer.
+fn scan_tree(paths: &[PathBuf], log: &mut dyn FnMut(String)) -> Result<TreeScan> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    6u8.hash(&mut hasher);
+
     let mut used_roots: HashSet<String> = HashSet::new();
-    let mut entries: Vec<WireEntry> = Vec::new();
-    let mut total = 0usize;
+    let mut manifest = TreeManifest {
+        entries: Vec::new(),
+        total_bytes: 0,
+    };
+    let mut files = Vec::new();
+    let mut skips = SkipLogger::new(log);
 
     for path in paths {
-        if entries.len() >= MAX_TREE_ENTRIES {
-            log("clipboard tree: entry limit reached; sending a partial selection".to_string());
-            break;
-        }
         if path.file_name().is_none() {
-            log(format!(
+            skips.skip(format!(
                 "clipboard tree: skipping drive root {}",
                 path.display()
             ));
@@ -557,7 +808,7 @@ fn build_tree_entries(paths: &[PathBuf], log: &mut dyn FnMut(String)) -> Result<
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) => {
-                log(format!(
+                skips.skip(format!(
                     "clipboard tree: cannot stat {}: {err}",
                     path.display()
                 ));
@@ -565,109 +816,146 @@ fn build_tree_entries(paths: &[PathBuf], log: &mut dyn FnMut(String)) -> Result<
             }
         };
         if meta.file_type().is_symlink() {
-            log(format!("clipboard tree: skipping link {}", path.display()));
+            skips.skip(format!("clipboard tree: skipping link {}", path.display()));
             continue;
         }
         let root = unique_root_name(path, &mut used_roots);
         if meta.is_dir() {
             if is_directory_link(&meta) {
-                log(format!(
+                skips.skip(format!(
                     "clipboard tree: skipping directory link {}",
                     path.display()
                 ));
                 continue;
             }
-            collect_dir(path, &root, 1, &mut entries, &mut total, log);
+            push_dir(&mut manifest, &root, &mut hasher)?;
+            scan_dir(
+                path,
+                &root,
+                1,
+                &mut manifest,
+                &mut files,
+                &mut hasher,
+                &mut skips,
+            )?;
         } else if meta.is_file() {
-            let size = meta.len() as usize;
-            if size > MAX_FILES_TOTAL || total.saturating_add(size) > MAX_FILES_TOTAL {
-                log(format!(
-                    "clipboard tree: skipping {} (size limit)",
-                    path.display()
-                ));
-                continue;
-            }
-            match fs::read(path) {
-                Ok(data) => {
-                    if total.saturating_add(data.len()) > MAX_FILES_TOTAL {
-                        log(format!(
-                            "clipboard tree: skipping {} (size limit)",
-                            path.display()
-                        ));
-                        continue;
-                    }
-                    total += data.len();
-                    entries.push(WireEntry {
-                        path: root,
-                        data: Some(data),
-                    });
-                }
-                Err(err) => log(format!(
-                    "clipboard tree: cannot read {}: {err}",
-                    path.display()
-                )),
-            }
+            add_file(&mut manifest, &mut files, &root, path, &meta, &mut hasher)?;
         } else {
-            log(format!(
+            skips.skip(format!(
                 "clipboard tree: skipping special file {}",
                 path.display()
             ));
         }
     }
+    skips.finish();
 
-    if entries.is_empty() {
+    if manifest.entries.is_empty() {
         bail!("no readable files in the selection");
     }
-    Ok(entries)
+    Ok(TreeScan {
+        manifest,
+        files,
+        fingerprint: hasher.finish(),
+    })
 }
 
-fn collect_dir(
+fn push_dir(
+    manifest: &mut TreeManifest,
+    rel: &str,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) -> Result<()> {
+    use std::hash::Hash;
+
+    if manifest.entries.len() >= MAX_STREAM_ENTRIES {
+        bail!("clipboard tree: more than {MAX_STREAM_ENTRIES} entries; nothing sent");
+    }
+    rel.hash(hasher);
+    false.hash(hasher);
+    0u64.hash(hasher);
+    manifest.entries.push(TreeMeta {
+        path: rel.to_string(),
+        dir: true,
+        size: 0,
+    });
+    Ok(())
+}
+
+fn add_file(
+    manifest: &mut TreeManifest,
+    files: &mut Vec<(PathBuf, u64)>,
+    rel: &str,
+    path: &Path,
+    meta: &fs::Metadata,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) -> Result<()> {
+    use std::hash::Hash;
+
+    let size = meta.len();
+    let next = manifest.total_bytes.saturating_add(size);
+    if next > MAX_STREAM_BYTES {
+        bail!(
+            "clipboard tree: folder is larger than {} GB; nothing sent",
+            MAX_STREAM_BYTES / (1024 * 1024 * 1024)
+        );
+    }
+    manifest.total_bytes = next;
+    rel.hash(hasher);
+    true.hash(hasher);
+    size.hash(hasher);
+    // Include mtime so copying the same folder after an edit of equal size is
+    // not mistaken for the duplicate Explorer notification.
+    if let Ok(modified) = meta.modified() {
+        modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .hash(hasher);
+    }
+    manifest.entries.push(TreeMeta {
+        path: rel.to_string(),
+        dir: false,
+        size,
+    });
+    files.push((path.to_path_buf(), size));
+    Ok(())
+}
+
+fn scan_dir(
     dir: &Path,
     rel: &str,
     depth: usize,
-    entries: &mut Vec<WireEntry>,
-    total: &mut usize,
-    log: &mut dyn FnMut(String),
-) {
-    if entries.len() >= MAX_TREE_ENTRIES {
-        return;
-    }
+    manifest: &mut TreeManifest,
+    files: &mut Vec<(PathBuf, u64)>,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+    skips: &mut SkipLogger,
+) -> Result<()> {
     if depth > MAX_TREE_DEPTH {
-        log(format!(
+        skips.skip(format!(
             "clipboard tree: depth limit reached at {}",
             dir.display()
         ));
-        return;
+        return Ok(());
     }
-    entries.push(WireEntry {
-        path: rel.to_string(),
-        data: None,
-    });
-
     let mut children: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(iter) => iter
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
             .collect(),
         Err(err) => {
-            log(format!(
+            skips.skip(format!(
                 "clipboard tree: cannot list {}: {err}",
                 dir.display()
             ));
-            return;
+            return Ok(());
         }
     };
     children.sort();
 
     for child in children {
-        if entries.len() >= MAX_TREE_ENTRIES {
-            log("clipboard tree: entry limit reached; sending a partial tree".to_string());
-            return;
-        }
         let meta = match fs::symlink_metadata(&child) {
             Ok(meta) => meta,
             Err(err) => {
-                log(format!(
+                skips.skip(format!(
                     "clipboard tree: cannot stat {}: {err}",
                     child.display()
                 ));
@@ -675,11 +963,11 @@ fn collect_dir(
             }
         };
         if meta.file_type().is_symlink() {
-            log(format!("clipboard tree: skipping link {}", child.display()));
+            skips.skip(format!("clipboard tree: skipping link {}", child.display()));
             continue;
         }
         let Some(name) = sanitized_component(&child) else {
-            log(format!(
+            skips.skip(format!(
                 "clipboard tree: skipping unusable name {}",
                 child.display()
             ));
@@ -688,44 +976,32 @@ fn collect_dir(
         let child_rel = format!("{rel}/{name}");
         if meta.is_dir() {
             if is_directory_link(&meta) {
-                log(format!(
+                skips.skip(format!(
                     "clipboard tree: skipping directory link {}",
                     child.display()
                 ));
                 continue;
             }
-            collect_dir(&child, &child_rel, depth + 1, entries, total, log);
+            push_dir(manifest, &child_rel, hasher)?;
+            scan_dir(
+                &child,
+                &child_rel,
+                depth + 1,
+                manifest,
+                files,
+                hasher,
+                skips,
+            )?;
         } else if meta.is_file() {
-            let size = meta.len() as usize;
-            if size > MAX_FILES_TOTAL || total.saturating_add(size) > MAX_FILES_TOTAL {
-                log(format!(
-                    "clipboard tree: skipping {} (size limit)",
-                    child.display()
-                ));
-                continue;
-            }
-            match fs::read(&child) {
-                Ok(data) => {
-                    if total.saturating_add(data.len()) > MAX_FILES_TOTAL {
-                        log(format!(
-                            "clipboard tree: skipping {} (size limit)",
-                            child.display()
-                        ));
-                        continue;
-                    }
-                    *total += data.len();
-                    entries.push(WireEntry {
-                        path: child_rel,
-                        data: Some(data),
-                    });
-                }
-                Err(err) => log(format!(
-                    "clipboard tree: cannot read {}: {err}",
-                    child.display()
-                )),
-            }
+            add_file(manifest, files, &child_rel, &child, &meta, hasher)?;
+        } else {
+            skips.skip(format!(
+                "clipboard tree: skipping special file {}",
+                child.display()
+            ));
         }
     }
+    Ok(())
 }
 
 /// Junctions / mount points are directories with a reparse attribute, but
@@ -771,51 +1047,113 @@ fn unique_root_name(path: &Path, used: &mut HashSet<String>) -> String {
     name
 }
 
-fn apply_frame(app: &Arc<App>, watcher: &Arc<Mutex<ClipboardWatcher>>, bytes: &[u8]) -> Result<()> {
+fn handle_frame(
+    app: &Arc<App>,
+    watcher: &Arc<Mutex<ClipboardWatcher>>,
+    import: &mut Option<TreeImport>,
+    bytes: &[u8],
+) -> Result<()> {
     let frame: Frame = postcard::from_bytes(bytes).context("decode clipboard frame")?;
+    match frame {
+        Frame::TreeStart(manifest) => {
+            if import.is_some() {
+                bail!("clipboard tree started while another was active");
+            }
+            *import = Some(TreeImport::start(app, manifest)?);
+            Ok(())
+        }
+        Frame::TreeChunk(data) => import
+            .as_mut()
+            .context("clipboard tree chunk without start")?
+            .chunk(app, &data),
+        Frame::TreeEnd => {
+            let import = import.take().context("clipboard tree end without start")?;
+            import.finish(app, watcher)
+        }
+        Frame::TreeAbort(reason) => {
+            match import.take() {
+                Some(import) => import.abort(app, &reason),
+                None => app.log(format!("clipboard tree: abort without start: {reason}")),
+            }
+            Ok(())
+        }
+        other => {
+            if import.is_some() {
+                bail!("unexpected clipboard frame during a tree transfer");
+            }
+            apply_decoded(app, watcher, other)
+        }
+    }
+}
+
+fn apply_decoded(
+    app: &Arc<App>,
+    watcher: &Arc<Mutex<ClipboardWatcher>>,
+    frame: Frame,
+) -> Result<()> {
     let summary = frame_summary(&frame);
     let fingerprint = frame_fingerprint(&frame);
     // Record before writing: from this moment the writer knows any change it
     // sees for this content is our own echo.
     *LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, Instant::now()));
 
+    let is_tree = matches!(frame, Frame::Tree(_));
     let mut file_dir: Option<PathBuf> = None;
-    let content = match &frame {
+    let content = match frame {
         Frame::Ping => return Ok(()),
-        Frame::Text(text) => ClipboardContent::Text(text.clone()),
-        Frame::Image { width, height, png } => ClipboardContent::Image {
-            width: *width,
-            height: *height,
-            png: png.clone(),
-        },
+        Frame::Text(text) => ClipboardContent::Text(text),
+        Frame::Image { width, height, png } => ClipboardContent::Image { width, height, png },
         Frame::Files(files) => {
-            let (paths, dir) = write_incoming_files(files)?;
+            let (paths, dir) = write_incoming_files(&files)?;
             file_dir = Some(dir);
             ClipboardContent::Files(paths)
         }
         Frame::Rich { text, formats } => ClipboardContent::Rich {
-            text: text.clone(),
+            text,
             formats: formats
-                .iter()
+                .into_iter()
                 .map(|format| lankvm_clipboard::NamedFormat {
-                    name: format.name.clone(),
-                    data: format.data.clone(),
+                    name: format.name,
+                    data: format.data,
                 })
                 .collect(),
         },
         Frame::Tree(entries) => {
-            let (paths, dir) = write_incoming_tree(entries, &config_dir().join("clipboard"))?;
+            let (paths, dir) = write_incoming_tree(&entries, &config_dir().join("clipboard"))?;
             file_dir = Some(dir);
             ClipboardContent::Files(paths)
         }
+        Frame::TreeStart(_) | Frame::TreeChunk(_) | Frame::TreeEnd | Frame::TreeAbort(_) => {
+            bail!("streamed clipboard tree reached the single-frame path")
+        }
     };
 
+    publish(
+        app,
+        watcher,
+        &content,
+        summary,
+        None,
+        file_dir.as_deref(),
+        is_tree,
+    )
+}
+
+fn publish(
+    app: &Arc<App>,
+    watcher: &Arc<Mutex<ClipboardWatcher>>,
+    content: &ClipboardContent,
+    summary: String,
+    elapsed: Option<Duration>,
+    file_dir: Option<&Path>,
+    tree: bool,
+) -> Result<()> {
     let mut last_err = None;
     for _ in 0..3 {
         // While this flag is set the writer will not consume the clipboard
         // sequence change caused by the write below.
         APPLYING.store(true, Ordering::SeqCst);
-        let result = lankvm_clipboard::write_supported(&content);
+        let result = lankvm_clipboard::write_supported(content);
         if result.is_ok() {
             SUPPRESSED_SEQ.store(lankvm_clipboard::sequence() as u64, Ordering::SeqCst);
         }
@@ -827,16 +1165,23 @@ fn apply_frame(app: &Arc<App>, watcher: &Arc<Mutex<ClipboardWatcher>>, bytes: &[
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .acknowledge();
-                match &file_dir {
+                if tree {
+                    *LAST_TREE_APPLIED.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now());
+                }
+                let timing = elapsed
+                    .map(|elapsed| format!(" (applied in {:.1}s)", elapsed.as_secs_f64()))
+                    .unwrap_or_default();
+                match file_dir {
                     Some(dir) => {
                         let formats = lankvm_clipboard::format_names();
                         app.log(format!(
-                            "clipboard received: {summary} -> {} [{}]",
+                            "clipboard received: {summary} -> {} [{}]{timing}",
                             dir.display(),
                             formats.join(", ")
                         ))
                     }
-                    None => app.log(format!("clipboard received: {summary}")),
+                    None => app.log(format!("clipboard received: {summary}{timing}")),
                 }
                 return Ok(());
             }
@@ -849,12 +1194,219 @@ fn apply_frame(app: &Arc<App>, watcher: &Arc<Mutex<ClipboardWatcher>>, bytes: &[
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("write clipboard failed")))
 }
 
+/// Receives a streamed folder transfer. Files are written straight to the
+/// bundle directory; the clipboard is only updated after `TreeEnd`, so a
+/// partial transfer can never be pasted. Dropping before completion deletes
+/// the half-written bundle.
+struct TreeImport {
+    dir: PathBuf,
+    pending: std::collections::VecDeque<(PathBuf, u64)>,
+    file: Option<(fs::File, u64)>,
+    received: u64,
+    total: u64,
+    reported: u64,
+    roots: Vec<PathBuf>,
+    files: usize,
+    dirs: usize,
+    started: Instant,
+    done: bool,
+}
+
+impl TreeImport {
+    fn start(app: &Arc<App>, manifest: TreeManifest) -> Result<Self> {
+        Self::start_in(config_dir().join("clipboard"), app, manifest)
+    }
+
+    fn start_in(base: PathBuf, app: &Arc<App>, manifest: TreeManifest) -> Result<Self> {
+        if manifest.entries.is_empty() {
+            bail!("clipboard tree manifest is empty");
+        }
+        if manifest.entries.len() > MAX_STREAM_ENTRIES {
+            bail!("clipboard tree manifest has too many entries");
+        }
+        if manifest.total_bytes > MAX_STREAM_BYTES {
+            bail!("clipboard tree is larger than the receive limit");
+        }
+
+        cleanup_clipboard_dirs(&base);
+        let dir = base.join(now_ms().to_string());
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+
+        let mut pending = std::collections::VecDeque::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        for entry in &manifest.entries {
+            let Some(relative) = safe_relative(&entry.path) else {
+                let _ = fs::remove_dir_all(&dir);
+                bail!("clipboard tree path rejected: {}", entry.path);
+            };
+            let target = dir.join(&relative);
+            if !target.starts_with(&dir) {
+                let _ = fs::remove_dir_all(&dir);
+                bail!("clipboard tree path escaped the bundle: {}", entry.path);
+            }
+            if let Some(top) = relative.components().next() {
+                let top_path = dir.join(top.as_os_str());
+                if !roots.contains(&top_path) {
+                    roots.push(top_path);
+                }
+            }
+            if entry.dir {
+                dirs += 1;
+                fs::create_dir_all(&target)
+                    .with_context(|| format!("create clipboard dir {}", target.display()))?;
+            } else {
+                files += 1;
+                if entry.size == 0 {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::File::create(&target)
+                        .with_context(|| format!("create clipboard file {}", target.display()))?;
+                } else {
+                    pending.push_back((target, entry.size));
+                }
+            }
+        }
+        if roots.is_empty() {
+            let _ = fs::remove_dir_all(&dir);
+            bail!("clipboard tree has no roots");
+        }
+        app.log(format!(
+            "clipboard tree: receiving {files} files, {dirs} dirs, {:.1} MB -> {}",
+            manifest.total_bytes as f64 / (1024.0 * 1024.0),
+            dir.display()
+        ));
+        Ok(Self {
+            dir,
+            pending,
+            file: None,
+            received: 0,
+            total: manifest.total_bytes,
+            reported: 0,
+            roots,
+            files,
+            dirs,
+            started: Instant::now(),
+            done: false,
+        })
+    }
+
+    fn chunk(&mut self, app: &Arc<App>, data: &[u8]) -> Result<()> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            if self.file.is_none() {
+                let Some((path, size)) = self.pending.pop_front() else {
+                    bail!("clipboard tree sent more data than the manifest announced");
+                };
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("create {}", parent.display()))?;
+                }
+                let file = fs::File::create(&path)
+                    .with_context(|| format!("create clipboard file {}", path.display()))?;
+                self.file = Some((file, size));
+            }
+            let (file, remaining) = self.file.as_mut().expect("checked above");
+            let take = rest.len().min(*remaining as usize);
+            file.write_all(&rest[..take])
+                .with_context(|| "write clipboard file")?;
+            self.received += take as u64;
+            *remaining -= take as u64;
+            rest = &rest[take..];
+            if *remaining == 0 {
+                self.file = None;
+            }
+        }
+        if self.received > MAX_STREAM_BYTES {
+            bail!("clipboard tree exceeded the receive limit");
+        }
+        if self.received - self.reported >= TREE_PROGRESS_STEP {
+            self.reported = self.received;
+            app.log(format!(
+                "clipboard tree: received {:.0}/{:.0} MB",
+                self.received as f64 / (1024.0 * 1024.0),
+                self.total as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<()> {
+        if self.file.is_some() {
+            bail!("clipboard tree ended before the current file was complete");
+        }
+        if let Some((path, size)) = self.pending.front() {
+            bail!(
+                "clipboard tree ended {} bytes short at {}",
+                size,
+                path.display()
+            );
+        }
+        if self.received != self.total {
+            bail!(
+                "clipboard tree size mismatch: expected {}, received {}",
+                self.total,
+                self.received
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, app: &Arc<App>, watcher: &Arc<Mutex<ClipboardWatcher>>) -> Result<()> {
+        self.verify()?;
+        let summary = format!(
+            "tree ({} files, {} dirs, {} bytes)",
+            self.files, self.dirs, self.total
+        );
+        publish(
+            app,
+            watcher,
+            &ClipboardContent::Files(self.roots.clone()),
+            summary,
+            Some(self.started.elapsed()),
+            Some(&self.dir),
+            true,
+        )?;
+        self.done = true;
+        if self.total >= TREE_PROGRESS_STEP {
+            crate::tray::notify(
+                app,
+                "資料夾已接收，可以貼上了",
+                "Folder received; Paste is ready",
+            );
+        }
+        Ok(())
+    }
+
+    fn abort(self, app: &Arc<App>, reason: &str) {
+        app.log(format!("clipboard tree: aborted: {reason}"));
+    }
+}
+
+impl Drop for TreeImport {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 fn recently_applied(fingerprint: u64) -> bool {
     let guard = LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner());
     match *guard {
         Some((fp, at)) => fp == fingerprint && at.elapsed() < REANNOUNCE_WINDOW,
         None => false,
     }
+}
+
+fn recently_applied_tree() -> bool {
+    LAST_TREE_APPLIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|at| at.elapsed() < REANNOUNCE_WINDOW)
+        .unwrap_or(false)
 }
 
 /// Identity of the content carried by a frame, computed from what is actually
@@ -897,6 +1449,24 @@ fn frame_fingerprint(frame: &Frame) -> u64 {
                 entry.data.hash(&mut hasher);
             }
         }
+        Frame::TreeStart(manifest) => {
+            6u8.hash(&mut hasher);
+            manifest.total_bytes.hash(&mut hasher);
+            for entry in &manifest.entries {
+                entry.path.hash(&mut hasher);
+                entry.dir.hash(&mut hasher);
+                entry.size.hash(&mut hasher);
+            }
+        }
+        Frame::TreeChunk(data) => {
+            7u8.hash(&mut hasher);
+            data.hash(&mut hasher);
+        }
+        Frame::TreeEnd => 8u8.hash(&mut hasher),
+        Frame::TreeAbort(reason) => {
+            9u8.hash(&mut hasher);
+            reason.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -933,6 +1503,14 @@ fn frame_summary(frame: &Frame) -> String {
                 .sum();
             format!("tree ({files} files, {dirs} dirs, {bytes} bytes)")
         }
+        Frame::TreeStart(manifest) => format!(
+            "tree start ({} entries, {} bytes)",
+            manifest.entries.len(),
+            manifest.total_bytes
+        ),
+        Frame::TreeChunk(data) => format!("tree chunk ({} bytes)", data.len()),
+        Frame::TreeEnd => "tree end".to_string(),
+        Frame::TreeAbort(reason) => format!("tree abort ({reason})"),
     }
 }
 
@@ -1116,8 +1694,13 @@ mod tests {
 
         let mut messages = Vec::new();
         let mut log = |message: String| messages.push(message);
-        let entries = build_tree_entries(&[src.join("album")], &mut log).unwrap();
-        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let scan = scan_tree(&[src.join("album")], &mut log).unwrap();
+        let paths: Vec<&str> = scan
+            .manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
 
         assert!(paths.contains(&"album"));
         assert!(paths.contains(&"album/cover.txt"));
@@ -1125,9 +1708,15 @@ mod tests {
         assert!(paths.contains(&"album/2026/a.txt"));
         assert!(paths.contains(&"album/empty"));
         assert_eq!(
-            entries.iter().filter(|entry| entry.data.is_some()).count(),
+            scan.manifest
+                .entries
+                .iter()
+                .filter(|entry| !entry.dir)
+                .count(),
             2
         );
+        assert_eq!(scan.files.len(), 2);
+        assert_eq!(scan.manifest.total_bytes, 6);
         assert!(messages.is_empty(), "{messages:?}");
 
         let _ = fs::remove_dir_all(&src);
@@ -1142,9 +1731,13 @@ mod tests {
         fs::write(src.join("b/album/two.txt"), b"2").unwrap();
 
         let mut log = |_message: String| {};
-        let entries =
-            build_tree_entries(&[src.join("a/album"), src.join("b/album")], &mut log).unwrap();
-        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let scan = scan_tree(&[src.join("a/album"), src.join("b/album")], &mut log).unwrap();
+        let paths: Vec<&str> = scan
+            .manifest
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
 
         assert!(paths.contains(&"album"));
         assert!(paths.contains(&"album (2)"));
@@ -1226,5 +1819,166 @@ mod tests {
         assert_eq!(frame_fingerprint(&frame), frame_fingerprint(&decoded));
         assert_eq!(frame_summary(&frame), "tree (1 files, 1 dirs, 1 bytes)");
         assert_eq!(frame_summary(&decoded), frame_summary(&frame));
+    }
+
+    #[test]
+    fn stream_frames_append_after_tree() {
+        let manifest = TreeManifest {
+            entries: vec![TreeMeta {
+                path: "album".into(),
+                dir: true,
+                size: 0,
+            }],
+            total_bytes: 0,
+        };
+        assert_eq!(
+            postcard::to_allocvec(&Frame::TreeStart(manifest.clone())).unwrap()[0],
+            6
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Frame::TreeChunk(vec![1, 2])).unwrap()[0],
+            7
+        );
+        assert_eq!(postcard::to_allocvec(&Frame::TreeEnd).unwrap()[0], 8);
+        assert_eq!(
+            postcard::to_allocvec(&Frame::TreeAbort("x".into())).unwrap()[0],
+            9
+        );
+
+        let bytes = postcard::to_allocvec(&Frame::TreeStart(manifest)).unwrap();
+        let decoded: Frame = postcard::from_bytes(&bytes).unwrap();
+        assert!(matches!(decoded, Frame::TreeStart(_)));
+    }
+
+    #[test]
+    fn stream_receiver_writes_chunks_and_empty_entries() {
+        let base = temp_root("stream");
+        let app = Arc::new(App::new(crate::state::Config::new(), 0, 0, 0, 0, None));
+        let manifest = TreeManifest {
+            entries: vec![
+                TreeMeta {
+                    path: "album".into(),
+                    dir: true,
+                    size: 0,
+                },
+                TreeMeta {
+                    path: "album/a.txt".into(),
+                    dir: false,
+                    size: 2,
+                },
+                TreeMeta {
+                    path: "album/empty".into(),
+                    dir: true,
+                    size: 0,
+                },
+                TreeMeta {
+                    path: "album/zero.txt".into(),
+                    dir: false,
+                    size: 0,
+                },
+                TreeMeta {
+                    path: "album/sub".into(),
+                    dir: true,
+                    size: 0,
+                },
+                TreeMeta {
+                    path: "album/sub/b.txt".into(),
+                    dir: false,
+                    size: 3,
+                },
+            ],
+            total_bytes: 5,
+        };
+
+        let mut import = TreeImport::start_in(base.join("bundle"), &app, manifest).unwrap();
+        import.chunk(&app, b"a").unwrap();
+        // One chunk can span the boundary between two files.
+        import.chunk(&app, b"bcde").unwrap();
+        import.chunk(&app, b"").unwrap();
+        import.verify().unwrap();
+
+        let dir = import.dir.clone();
+        assert_eq!(fs::read(dir.join("album/a.txt")).unwrap(), b"ab");
+        assert_eq!(fs::read(dir.join("album/sub/b.txt")).unwrap(), b"cde");
+        assert!(dir.join("album/empty").is_dir());
+        assert_eq!(fs::read(dir.join("album/zero.txt")).unwrap(), b"");
+        assert_eq!(import.roots.len(), 1);
+
+        import.done = true;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stream_end_to_end_over_tcp() {
+        let src = temp_root("stream-e2e");
+        fs::create_dir_all(src.join("album/empty")).unwrap();
+        fs::write(src.join("album/a.txt"), b"hello").unwrap();
+        fs::write(src.join("album/zero.txt"), b"").unwrap();
+        let big = vec![0x5Au8; 2_500_000];
+        fs::write(src.join("album/big.bin"), &big).unwrap();
+
+        let app = Arc::new(App::new(crate::state::Config::new(), 0, 0, 0, 0, None));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender_app = app.clone();
+        let source = src.join("album");
+        let sender = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            send_tree_stream(&sender_app, &mut stream, &[source], 0, Instant::now()).unwrap()
+        });
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let base = src.join("received");
+        fs::create_dir_all(&base).unwrap();
+        let mut import: Option<TreeImport> = None;
+        loop {
+            let bytes = read_frame(&mut stream).unwrap();
+            let frame: Frame = postcard::from_bytes(&bytes).unwrap();
+            match frame {
+                Frame::TreeStart(manifest) => {
+                    import = Some(TreeImport::start_in(base.clone(), &app, manifest).unwrap());
+                }
+                Frame::TreeChunk(data) => import.as_mut().unwrap().chunk(&app, &data).unwrap(),
+                Frame::TreeEnd => break,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+
+        let mut import = import.unwrap();
+        import.verify().unwrap();
+        assert_eq!(fs::read(import.dir.join("album/a.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(import.dir.join("album/big.bin")).unwrap(), big);
+        assert!(import.dir.join("album/empty").is_dir());
+        assert_eq!(fs::read(import.dir.join("album/zero.txt")).unwrap(), b"");
+        import.done = true;
+
+        let fingerprint = sender.join().unwrap().unwrap();
+        assert_ne!(fingerprint, 0);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn stream_receiver_rejects_traversal() {
+        let base = temp_root("stream-evil");
+        let app = Arc::new(App::new(crate::state::Config::new(), 0, 0, 0, 0, None));
+        let manifest = TreeManifest {
+            entries: vec![
+                TreeMeta {
+                    path: "album".into(),
+                    dir: true,
+                    size: 0,
+                },
+                TreeMeta {
+                    path: "../evil.txt".into(),
+                    dir: false,
+                    size: 4,
+                },
+            ],
+            total_bytes: 4,
+        };
+
+        assert!(TreeImport::start_in(base.join("bundle"), &app, manifest).is_err());
+        assert!(!base.join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

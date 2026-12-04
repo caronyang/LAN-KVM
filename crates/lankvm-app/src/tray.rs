@@ -1,6 +1,6 @@
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -36,6 +36,9 @@ const HOTKEY_ID: i32 = 0x4B01;
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();
 static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
+/// Tray window handle, stored as an integer so clipboard threads can post a
+/// balloon without sharing a raw HWND across threads.
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
 /// The hotkey is the last escape hatch, so keep retrying: a previous instance
 /// that hung without exiting still owns the registration until it dies.
@@ -97,6 +100,7 @@ pub fn run(app: Arc<App>) -> ! {
                 std::thread::sleep(Duration::from_secs(3600));
             }
         }
+        TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
 
         // Global emergency hotkey. Registered by the app (not the engine) so it
         // still works when the engine is wedged and the cursor is clipped.
@@ -136,6 +140,39 @@ fn set_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
     let count = encoded.len().min(nid.szTip.len());
     nid.szTip = [0; 128];
     nid.szTip[..count].copy_from_slice(&encoded[..count]);
+}
+
+fn set_field(target: &mut [u16], value: &str) {
+    let encoded: Vec<u16> = value.encode_utf16().take(target.len() - 1).collect();
+    target.fill(0);
+    target[..encoded.len()].copy_from_slice(&encoded);
+}
+
+/// Shows a tray balloon. Used for clipboard events that otherwise only appear
+/// in the log, such as a large folder becoming ready to paste.
+pub fn notify(app: &Arc<App>, zh_text: &str, en_text: &str) {
+    let hwnd = TRAY_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let is_zh = app
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lang
+        .eq_ignore_ascii_case("zh");
+    let body = if is_zh { zh_text } else { en_text };
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        set_field(&mut nid.szInfoTitle, "LAN-KVM");
+        set_field(&mut nid.szInfo, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
 
 fn status_text(app: &Arc<App>) -> String {

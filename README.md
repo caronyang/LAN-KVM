@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.16-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.17-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,15 +12,18 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.1.16 — folder paste fix.** Verified on two Windows 11 machines on a
+> **Status: v1.1.17 — streamed folder transfer.** Verified on two Windows 11 machines on a
 > wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and bidirectional
 > clipboard for text, tables, screenshots, files and folders.
 >
+> v1.1.17 sends folders in chunks instead of one in-memory frame, so multi-GB folders transfer
+> without the old 128 MB ceiling. The manifest is scanned first, files stream at 1 MiB per
+> chunk, and the receiving clipboard is only updated after the last byte arrives — a partial
+> transfer would never be pasted. The tray shows "Folder received" when it is ready.
 > v1.1.16 puts received files and folders on the clipboard the same way Explorer does: as a
-> shell data object carrying `CF_HDROP`, `Shell IDList Array` and `FileNameW`. Windows 11 can
-> keep Paste greyed out for a directory when only a bare drop list is present; the shell object
-> makes Paste available and keeps the same tree. v1.1.15 lets a copied folder travel with its
-> internal layout: subfolders (including empty ones) and relative paths are preserved.
+> shell data object carrying `CF_HDROP`, `Shell IDList Array` and `FileNameW`, so Paste is not
+> greyed out. v1.1.15 lets a copied folder travel with its internal layout: subfolders
+> (including empty ones) and relative paths are preserved.
 > v1.1.14 carries rich clipboard formats (HTML, RTF and Excel XML) next to the plain text, so a
 > range copied in Excel pastes as a formatted table — borders, fills, number formats and merged
 > cells included. v1.1.13 fixed the return edge going unresponsive after operating on the peer
@@ -146,6 +149,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.14](docs/release-notes-v1.1.14.md)
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
 - [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
+- [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
@@ -161,11 +165,15 @@ Most documents are written in Traditional Chinese.
 - **Clipboard needs both machines signed in** — the sign-in screen supports keyboard/mouse only.
 - **Rich clipboard needs v1.1.14+ on both machines** — an older peer still syncs text, images and
   files, but cannot apply Excel/Word rich frames.
-- **Folder copy needs v1.1.15+ on both machines** — older peers drop the tree frame; copy the
-  folder's files instead. Folder copies are capped at 5,000 entries / 128 MB and skip directory
-  junctions. File attributes, ACLs and timestamps are not preserved.
-- **Folder paste needs v1.1.16 on the receiving machine** — v1.1.15 receives the tree but writes
-  only a bare `CF_HDROP`, which Windows 11 may leave with Paste greyed out.
+- **Folder copy needs v1.1.17+ on both machines** — v1.1.17 streams folders; a 1.1.15/1.1.16
+  receiver cannot decode the stream frames. A 1.1.17 receiver still accepts the old whole-tree
+  frame from older senders. Streamed folders are capped at 16 GB / 200,000 entries and skip
+  directory junctions. File attributes, ACLs and timestamps are not preserved.
+- **Wait for "Folder received" before pasting** — a large folder is written to
+  `%LOCALAPPDATA%\LAN-KVM\clipboard\` first; until the tray says it is ready, Paste still uses
+  the previous clipboard content. The receiving machine needs free space for the bundle.
+- **Folder paste needs v1.1.16+ on the receiving machine** — v1.1.15 writes only a bare
+  `CF_HDROP`, which Windows 11 may leave with Paste greyed out.
 - **Multi-monitor / mixed DPI** is not verified yet.
 - Tray icons on Windows 11 may be hidden behind `^`; drag it out once.
 
