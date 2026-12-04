@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.17-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.18-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,14 +12,18 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.1.17 — streamed folder transfer.** Verified on two Windows 11 machines on a
-> wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and bidirectional
-> clipboard for text, tables, screenshots, files and folders.
+> **Status: v1.1.18 — visible folder transfer progress.** Verified on two Windows 11 machines
+> on a wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and
+> bidirectional clipboard for text, tables, screenshots, files and folders.
 >
+> v1.1.18 adds an always-on-top progress window for folder transfers: it shows
+> "Receiving folder 1.0 / 3.6 GB" while the peer is writing, then changes to
+> "Folder received — Paste is ready now" and plays a short beep. A 3.68 GB folder with 10,835
+> files completed in about 3.7 minutes in the test logs.
 > v1.1.17 sends folders in chunks instead of one in-memory frame, so multi-GB folders transfer
 > without the old 128 MB ceiling. The manifest is scanned first, files stream at 1 MiB per
 > chunk, and the receiving clipboard is only updated after the last byte arrives — a partial
-> transfer would never be pasted. The tray shows "Folder received" when it is ready.
+> transfer would never be pasted.
 > v1.1.16 puts received files and folders on the clipboard the same way Explorer does: as a
 > shell data object carrying `CF_HDROP`, `Shell IDList Array` and `FileNameW`, so Paste is not
 > greyed out. v1.1.15 lets a copied folder travel with its internal layout: subfolders
@@ -67,7 +71,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.1.16.exe
+LAN-KVM-Setup-1.1.18.exe
 ```
 
 Run it (UAC → Yes), choose English or 繁體中文, then:
@@ -83,7 +87,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment:
 
 ```powershell
-LAN-KVM-Setup-1.1.16.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.1.18.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -118,7 +122,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.16.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.18.exe
 ```
 
 Local checks:
@@ -150,6 +154,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
 - [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
 - [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
+- [Release notes v1.1.18](docs/release-notes-v1.1.18.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
@@ -169,9 +174,10 @@ Most documents are written in Traditional Chinese.
   receiver cannot decode the stream frames. A 1.1.17 receiver still accepts the old whole-tree
   frame from older senders. Streamed folders are capped at 16 GB / 200,000 entries and skip
   directory junctions. File attributes, ACLs and timestamps are not preserved.
-- **Wait for "Folder received" before pasting** — a large folder is written to
-  `%LOCALAPPDATA%\LAN-KVM\clipboard\` first; until the tray says it is ready, Paste still uses
-  the previous clipboard content. The receiving machine needs free space for the bundle.
+- **Wait for the progress window to say "Folder received"** — a large folder is written to
+  `%LOCALAPPDATA%\LAN-KVM\clipboard\` first; until it finishes, Paste still uses the previous
+  clipboard content. The window updates every 128 MB and stays up for 9 seconds after
+  completion. The receiving machine needs free space for the bundle.
 - **Folder paste needs v1.1.16+ on the receiving machine** — v1.1.15 writes only a bare
   `CF_HDROP`, which Windows 11 may leave with Paste greyed out.
 - **Multi-monitor / mixed DPI** is not verified yet.

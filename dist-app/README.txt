@@ -1,7 +1,7 @@
-LAN-KVM 1.1.17
+LAN-KVM 1.1.18
 ==========
 
-這是一個**單一安裝檔**：LAN-KVM-Setup-1.1.17.exe
+這是一個**單一安裝檔**：LAN-KVM-Setup-1.1.18.exe
 App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 安裝精靈有 English / 繁體中文可選；程式 UI 預設 English，右上角可切換中文。
 
@@ -13,7 +13,7 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 安裝
 ----
 1. 建議先從系統匣右鍵「停止連線」再安裝（避免升級時中斷遠端控制）。
-2. 執行 LAN-KVM-Setup-1.1.17.exe（會跳 UAC，按「是」）。
+2. 執行 LAN-KVM-Setup-1.1.18.exe（會跳 UAC，按「是」）。
 3. 安裝到 C:\Program Files\LAN-KVM，並自動：
    - 建立防火牆規則：UDP 45870 / 45871 / 45872、TCP 45873（log 回傳）、TCP 45875（剪貼簿）
    - 安裝並啟動 LAN-KVM SYSTEM 服務（登入畫面 / UAC），session agent 不顯示 console
@@ -79,8 +79,10 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
   Word 等富文字內容同樣會帶過去樣式，記事本仍收到純文字。
 - 複製整個資料夾（含子資料夾與空目錄）會保留目錄結構，貼上後建立同樣的目錄樹。
 - 1.1.17 起目錄改用**分塊串流**：先送出目錄清單，再以每塊 1 MiB 傳檔案，GB 級目錄也
-  可以傳，不再受舊版 128 MB 限制。接收端寫完最後一個檔案才更新剪貼簿；完成時系統匣
-  會顯示「資料夾已接收，可以貼上了」。
+  可以傳，不再受舊版 128 MB 限制。接收端寫完最後一個檔案才更新剪貼簿。
+- 1.1.18 起大型目錄（128 MB 以上）會在螢幕右下角顯示**置頂進度視窗**：
+  傳送中顯示「正在接收資料夾 1.0 / 3.6 GB」，完成後變成「資料夾已接收／現在可以貼上了」
+  並發出提示音，停留 9 秒。看到這個訊息再貼上即可。
 - 接收端 1.1.16 起改用與 Explorer 相同的 shell data object（`CF_HDROP`＋
   `Shell IDList Array`＋`FileNameW`），修正 1.1.15 收到目錄後「貼上」仍反灰的問題。
 - 傳輸：TCP 45875（只有 client 端監聽、master 端主動連線），雙向。
@@ -90,7 +92,8 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 - 串流資料夾上限：200,000 個項目（含目錄）、16 GB；目錄 junction／symlink 會跳過，
   雲端檔案仍會讀取。檔案屬性、ACL 與時間戳記不保留。接收端需要足夠的磁碟空間
   （會先把整包目錄寫到 `%LOCALAPPDATA%`）。
-- 大型目錄傳送需要時間：未出現「資料夾已接收」前，貼上仍是上一個剪貼簿內容。
+- 大型目錄傳送需要時間：未出現「資料夾已接收／現在可以貼上了」前，貼上仍是上一個
+  剪貼簿內容。進度視窗每 128 MB 更新一次。
 - 舊的暫存檔會在 2 天後自動清除。
 - 回音抑制：用「自己寫入的剪貼簿序號 + 3 秒內容窗」精確忽略回音，
   不會互丟同一份內容，也不會吞掉你貼上後立刻複製的新東西。
@@ -169,7 +172,7 @@ B 先開機 / IP 變更
 
 移除程式
 --------
-- 用 Windows「設定 → 應用程式 → 已安裝的應用程式」找到 **LAN-KVM 1.1.17** 按解除安裝，
+- 用 Windows「設定 → 應用程式 → 已安裝的應用程式」找到 **LAN-KVM 1.1.18** 按解除安裝，
   或執行開始功能表的「解除安裝 LAN-KVM」。
 - 解除安裝會自動：結束常駐程式、移除 SYSTEM 服務、刪除兩個開機排程、
   刪除防火牆規則、移除登入自動啟動。
@@ -199,8 +202,9 @@ B 先開機 / IP 變更
   Windows 11 可能停用貼上。1.1.16 會寫入 `Shell IDList Array` 等 shell 格式。
   看 app.log 的 `clipboard received: tree ... [格式清單]` 可確認實際寫入內容。
 - **複製大型資料夾後貼上仍是舊內容**：`1.1.17` 需要先傳完並寫入暫存目錄，完成前貼上
-  一定是舊剪貼簿。等系統匣出現「資料夾已接收」再貼；log 會顯示
-  `clipboard tree: receiving ...`、`clipboard received: tree ...`。兩台都要 `1.1.17`。
+  一定是舊剪貼簿。`1.1.18` 會顯示進度視窗，等它變成「資料夾已接收／現在可以貼上了」
+  再貼；log 會顯示 `clipboard tree: receiving ...`、`clipboard received: tree ...`。
+  兩台都要 `1.1.18`。
 - 登入畫面無法控制：確認 sc query LAN-KVM 是 RUNNING，且 service.log 有
   Winlogon: injector active。
 - A 完全看不到 B（B 在登入頁）：
@@ -208,5 +212,5 @@ B 先開機 / IP 變更
   2. 登入 B 後 `sc query LAN-KVM` 必須 RUNNING。
   3. `service.log` 要有 `identity announce`、`started session agent`；
      `session.log` 要有 `session agent started`、`winjector prestarted`。
-  4. 若服務不是 RUNNING 或沒有上述 log，重新執行 `LAN-KVM-Setup-1.1.17.exe`。
+  4. 若服務不是 RUNNING 或沒有上述 log，重新執行 `LAN-KVM-Setup-1.1.18.exe`。
 - 安裝失敗：看 %TEMP%\lankvm-setup.log。

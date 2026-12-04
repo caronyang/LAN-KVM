@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.1.17-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.18-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,12 +11,15 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.1.17（目錄串流傳送）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.1.18（目錄傳送進度視窗）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
+> v1.1.18 新增目錄傳送的置頂進度視窗：傳送中顯示「正在接收資料夾 1.0 / 3.6 GB」，
+> 完成後變成「資料夾已接收／現在可以貼上了」並發出提示音。測試 log 中 3.68 GB、
+> 10,835 個檔案約 3.7 分鐘完成。
 > v1.1.17 改用分塊串流傳送目錄，不再把整個目錄塞進一個記憶體 frame，因此 GB 級目錄也能
-> 傳送，沒有舊版 128 MB 上限。先掃描manifest，再以每塊 1 MiB 串流檔案；接收端要收到最後
-> 一個位元組才更新剪貼簿，所以不會貼到殘缺的目錄。完成時系統匣會顯示「資料夾已接收」。
+> 傳送，沒有舊版 128 MB 上限。先掃描 manifest，再以每塊 1 MiB 串流檔案；接收端要收到最後
+> 一個位元組才更新剪貼簿，所以不會貼到殘缺的目錄。
 > v1.1.16 改用和 Explorer 相同的方式把收到的檔案／目錄放進剪貼簿：shell data object，
 > 同時帶 `CF_HDROP`、`Shell IDList Array` 與 `FileNameW`，避免「貼上」反灰。
 > v1.1.15 支援複製整個目錄：子資料夾（包含空目錄）與相對路徑都會保留。
@@ -60,7 +63,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.1.16.exe
+LAN-KVM-Setup-1.1.18.exe
 ```
 
 執行（UAC 按「是」），選 English 或 繁體中文，然後：
@@ -76,7 +79,7 @@ LAN-KVM-Setup-1.1.16.exe
 IT 大量部署可用無聲安裝：
 
 ```powershell
-LAN-KVM-Setup-1.1.16.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.1.18.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -110,7 +113,7 @@ LAN-KVM-Setup-1.1.16.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.16.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.1.18.exe
 ```
 
 本機檢查：
@@ -142,6 +145,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.15](docs/release-notes-v1.1.15.md)
 - [Release notes v1.1.16](docs/release-notes-v1.1.16.md)
 - [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
+- [Release notes v1.1.18](docs/release-notes-v1.1.18.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 
@@ -158,9 +162,9 @@ cargo build -p lankvm-devtools
 - **目錄複製需要兩台都是 v1.1.17 以上**：v1.1.17 使用串流 frame，1.1.15／1.1.16
   接收端無法解碼；1.1.17 接收端仍可接受舊版送出的整包 tree。串流目錄上限 16 GB／
   200,000 個項目，會跳過目錄 junction／symlink，且不保留檔案屬性、ACL 與時間戳記。
-- **大型目錄要等「資料夾已接收」再貼上**：目錄會先寫到
-  `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是上一個剪貼簿內容。接收端需要足夠的
-  磁碟空間。
+- **大型目錄要等進度視窗顯示「資料夾已接收」再貼上**：目錄會先寫到
+  `%LOCALAPPDATA%\LAN-KVM\clipboard\`，完成前貼上仍是上一個剪貼簿內容。進度視窗每 128 MB
+  更新一次，完成後會停留 9 秒。接收端需要足夠的磁碟空間。
 - **目錄貼上需要接收端是 v1.1.16 以上**：v1.1.15 只寫入裸 `CF_HDROP`，
   Windows 11 可能讓「貼上」反灰。
 - **多螢幕／混合 DPI** 尚未實機驗收。

@@ -50,7 +50,10 @@ const MAX_TREE_DEPTH: usize = 32;
 const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_STREAM_ENTRIES: usize = 200_000;
 const TREE_CHUNK: usize = 1024 * 1024;
-const TREE_PROGRESS_STEP: u64 = 512 * 1024 * 1024;
+const TREE_PROGRESS_STEP: u64 = 128 * 1024 * 1024;
+/// Folder transfers at least this large get the on-screen progress window;
+/// smaller ones finish before it would be useful.
+const TREE_UI_THRESHOLD: u64 = 128 * 1024 * 1024;
 /// Explorer can bump the clipboard sequence more than once for a single copy.
 /// Ignore an identical manifest inside this window instead of sending GBs
 /// twice.
@@ -164,6 +167,29 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn is_zh(app: &Arc<App>) -> bool {
+    app.config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lang
+        .eq_ignore_ascii_case("zh")
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn percent(done: u64, total: u64) -> u32 {
+    done.saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(100)
+        .min(100) as u32
 }
 
 pub fn start(app: Arc<App>) {
@@ -338,6 +364,18 @@ fn run_session(app: Arc<App>, mut stream: TcpStream, send_initial: bool) -> Resu
                                 &reader_app,
                                 "資料夾接收失敗，詳情請看紀錄",
                                 "Folder receive failed; see logs",
+                            );
+                            crate::progress::fail(
+                                if is_zh(&reader_app) {
+                                    "資料夾接收失敗"
+                                } else {
+                                    "Folder receive failed"
+                                },
+                                if is_zh(&reader_app) {
+                                    "詳情請看 app.log"
+                                } else {
+                                    "See app.log for details"
+                                },
                             );
                         }
                         // Drop a half-written tree so the next frame is not
@@ -522,6 +560,18 @@ fn send_content(
                         "資料夾未傳送，詳情請看紀錄",
                         "Folder not sent; see logs",
                     );
+                    crate::progress::fail(
+                        if is_zh(app) {
+                            "資料夾未傳送"
+                        } else {
+                            "Folder not sent"
+                        },
+                        if is_zh(app) {
+                            "詳情請看 app.log"
+                        } else {
+                            "See app.log for details"
+                        },
+                    );
                     Err(err)
                 }
             };
@@ -569,6 +619,21 @@ fn send_tree_stream(
         "clipboard tree: sending {summary} ({:.1} MB)",
         total as f64 / (1024.0 * 1024.0)
     ));
+    let zh = is_zh(app);
+    if total >= TREE_UI_THRESHOLD {
+        crate::progress::show(
+            if zh {
+                "正在傳送資料夾"
+            } else {
+                "Sending folder"
+            },
+            &if zh {
+                format!("{:.1} GB · 接收端完成後會再通知", gb(total))
+            } else {
+                format!("{:.1} GB · the receiver will confirm when ready", gb(total))
+            },
+        );
+    }
     let started = Instant::now();
     write_frame(
         stream,
@@ -615,6 +680,14 @@ fn send_tree_stream(
                     sent as f64 / (1024.0 * 1024.0),
                     total as f64 / (1024.0 * 1024.0)
                 ));
+                crate::progress::update(
+                    &if zh {
+                        format!("已傳送 {:.0} / {:.0} MB", mb(sent), mb(total))
+                    } else {
+                        format!("Sent {:.0} / {:.0} MB", mb(sent), mb(total))
+                    },
+                    percent(sent, total),
+                );
             }
         }
     }
@@ -628,6 +701,20 @@ fn send_tree_stream(
         "clipboard sent: tree ({summary}) in {:.1}s",
         started.elapsed().as_secs_f64()
     ));
+    if total >= TREE_UI_THRESHOLD {
+        crate::progress::done(
+            if zh {
+                "資料夾已傳送"
+            } else {
+                "Folder sent"
+            },
+            if zh {
+                "等待接收端寫入完成"
+            } else {
+                "Waiting for the receiver to finish writing"
+            },
+        );
+    }
     Ok(Some(scan.fingerprint))
 }
 
@@ -1278,6 +1365,24 @@ impl TreeImport {
             manifest.total_bytes as f64 / (1024.0 * 1024.0),
             dir.display()
         ));
+        if manifest.total_bytes >= TREE_UI_THRESHOLD {
+            let zh = is_zh(app);
+            crate::progress::show(
+                if zh {
+                    "正在接收資料夾"
+                } else {
+                    "Receiving folder"
+                },
+                &if zh {
+                    format!("{:.1} GB · 完成後可以貼上", gb(manifest.total_bytes))
+                } else {
+                    format!(
+                        "{:.1} GB · Paste when this finishes",
+                        gb(manifest.total_bytes)
+                    )
+                },
+            );
+        }
         Ok(Self {
             dir,
             pending,
@@ -1329,6 +1434,19 @@ impl TreeImport {
                 self.received as f64 / (1024.0 * 1024.0),
                 self.total as f64 / (1024.0 * 1024.0)
             ));
+            let zh = is_zh(app);
+            crate::progress::update(
+                &if zh {
+                    format!("已接收 {:.0} / {:.0} MB", mb(self.received), mb(self.total))
+                } else {
+                    format!(
+                        "Received {:.0} / {:.0} MB",
+                        mb(self.received),
+                        mb(self.total)
+                    )
+                },
+                percent(self.received, self.total),
+            );
         }
         Ok(())
     }
@@ -1370,6 +1488,21 @@ impl TreeImport {
             true,
         )?;
         self.done = true;
+        if self.total >= TREE_UI_THRESHOLD {
+            let zh = is_zh(app);
+            crate::progress::done(
+                if zh {
+                    "資料夾已接收"
+                } else {
+                    "Folder received"
+                },
+                if zh {
+                    "現在可以貼上了"
+                } else {
+                    "Paste is ready now"
+                },
+            );
+        }
         if self.total >= TREE_PROGRESS_STEP {
             crate::tray::notify(
                 app,
@@ -1382,6 +1515,21 @@ impl TreeImport {
 
     fn abort(self, app: &Arc<App>, reason: &str) {
         app.log(format!("clipboard tree: aborted: {reason}"));
+        if self.total >= TREE_UI_THRESHOLD {
+            let zh = is_zh(app);
+            crate::progress::fail(
+                if zh {
+                    "資料夾接收失敗"
+                } else {
+                    "Folder receive failed"
+                },
+                if zh {
+                    "詳情請看 app.log"
+                } else {
+                    "See app.log for details"
+                },
+            );
+        }
     }
 }
 

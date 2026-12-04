@@ -5,6 +5,7 @@ mod engine;
 mod http;
 mod logs;
 mod net;
+mod progress;
 mod state;
 mod tray;
 
@@ -17,10 +18,42 @@ pub const DEFAULT_CONTROL_PORT: u16 = 45_871;
 pub const DEFAULT_DATA_PORT: u16 = 45_872;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 45_870;
 
+#[cfg(windows)]
+fn run_progress_test() -> ! {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    };
+
+    unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        progress::init(hinstance);
+    }
+    std::thread::spawn(|| {
+        progress::show("正在接收資料夾", "3.6 GB · 完成後可以貼上");
+        for step in 0..=100u32 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            progress::update(&format!("已接收 {} / 3680 MB", step * 36), step);
+        }
+        progress::done("資料夾已接收", "現在可以貼上了");
+    });
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--engine") {
         engine::run_engine(args.into_iter());
+    }
+    if args.iter().any(|a| a == "--progress-test") {
+        run_progress_test();
     }
 
     let mut http_port = DEFAULT_HTTP_PORT;

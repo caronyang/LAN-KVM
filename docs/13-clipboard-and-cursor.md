@@ -207,6 +207,19 @@ Explorer 複製資料夾時，`CF_HDROP` 裡是目錄路徑。1.1.14 之前 `bui
 
 大型目錄完成時系統匣會顯示通知；在通知出現前貼上仍是舊剪貼簿內容。
 
+### 1.12 目錄傳送進度視窗（v1.1.18）
+
+大型目錄要幾分鐘，單靠系統匣氣泡很容易漏看。1.1.18 新增 `progress.rs`：
+
+- 邊框 `WS_POPUP`、`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，不搶焦點
+- 用 GDI 直接畫背景、標題、說明與進度條；失敗時進度條變紅色
+- 顯示在 `SPI_GETWORKAREA` 的右下角
+- `TreeImport` 每 128 MB 呼叫 `progress::update`；收到 `TreeEnd` 並發佈剪貼簿後呼叫
+  `progress::done`，停留 9 秒並 `Beep`
+- 傳送端也顯示對應進度，完成後提示「等待接收端寫入完成」
+- 視窗文字依 `config.lang` 切換中英文
+- `--progress-test` 可在不傳檔案的情況下檢查視窗是否正常顯示
+
 ---
 
 ## 2. 控制端游標隱藏

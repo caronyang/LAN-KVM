@@ -101,6 +101,7 @@ pub fn run(app: Arc<App>) -> ! {
             }
         }
         TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
+        crate::progress::init(hinstance);
 
         // Global emergency hotkey. Registered by the app (not the engine) so it
         // still works when the engine is wedged and the cursor is clipped.
