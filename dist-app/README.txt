@@ -13,7 +13,8 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 安裝
 ----
 1. 建議先從系統匣右鍵「停止連線」再安裝（避免升級時中斷遠端控制）。
-2. 執行 LAN-KVM-Setup-1.2.0.exe（會跳 UAC，按「是」）。
+2. **以系統管理員權限**執行 LAN-KVM-Setup-1.2.0.exe（右鍵 →「以系統管理員身分執行」，
+   或 UAC 按「是」）。沒有提權會無法安裝服務、Program Files 檔案與右鍵選單。
 3. 安裝到 C:\Program Files\LAN-KVM，並自動：
    - 建立防火牆規則：UDP 45870 / 45871 / 45872、TCP 45873（log 回傳）、TCP 45875（剪貼簿）
    - 安裝並啟動 LAN-KVM SYSTEM 服務（登入畫面 / UAC），session agent 不顯示 console

@@ -73,7 +73,9 @@ Download the latest installer from **[Releases](https://github.com/caronyang/LAN
 LAN-KVM-Setup-1.2.0.exe
 ```
 
-Run it (UAC → Yes), choose English or 繁體中文, then:
+**Run the installer as administrator** (right-click → *Run as administrator*, or accept the
+UAC prompt). Without elevation the service, the files under `Program Files` and the Explorer
+right-click menu cannot be installed. Choose English or 繁體中文, then:
 
 1. Open LAN-KVM on machine **A** (tray icon → Open settings).
 2. Rescan and pick machine **B** → **Pair**.
@@ -83,7 +85,7 @@ Run it (UAC → Yes), choose English or 繁體中文, then:
 The installer creates the service, firewall rules, boot tasks, shortcuts, and the sign-in
 auto-start entry. Uninstall from Windows *Settings → Apps*.
 
-Silent install for IT deployment:
+Silent install for IT deployment — run from an **elevated** PowerShell or Command Prompt:
 
 ```powershell
 LAN-KVM-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART

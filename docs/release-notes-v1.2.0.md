@@ -4,6 +4,13 @@
 
 ## English
 
+### Install as administrator
+
+Run `LAN-KVM-Setup-1.2.0.exe` **as administrator** (right-click → *Run as administrator*, or
+accept the UAC prompt). Without elevation the SYSTEM service, the files under `Program Files`
+and the Explorer right-click / SendTo entries cannot be installed, and the app may fail to
+start. Silent installs must also be run from an elevated PowerShell or Command Prompt.
+
 ### What's new
 
 A new explicit action, **Send with LAN-KVM**, moves a folder or a large file to the peer
@@ -68,7 +75,7 @@ SHA256 2E8C14DF47DD8509157E8CADEBAAC1B2FFB28D2C7B48C48D8519B3FDEE051041
 
 ### How to test
 
-1. Install 1.2.0 on **both** machines.
+1. Install 1.2.0 **as administrator** on **both** machines.
 2. Right-click a folder (or a 650 MB single file) → **Send with LAN-KVM**.
 3. Watch the progress window on both machines. When the receiver says **Folder received —
    Paste is ready now**, paste on that machine.
@@ -80,6 +87,13 @@ SHA256 2E8C14DF47DD8509157E8CADEBAAC1B2FFB28D2C7B48C48D8519B3FDEE051041
 ---
 
 ## 繁體中文
+
+### 請以系統管理員權限安裝
+
+請**以系統管理員權限**執行 `LAN-KVM-Setup-1.2.0.exe`（右鍵 →「以系統管理員身分執行」，
+或 UAC 按「是」）。沒有提權會無法安裝 SYSTEM 服務、`Program Files` 下的檔案，以及
+Explorer 右鍵／SendTo 項目，程式也可能無法啟動。無聲安裝同樣要在已提權的
+PowerShell／命令提示字元執行。
 
 ### 新功能
 
@@ -138,7 +152,7 @@ SHA256 2E8C14DF47DD8509157E8CADEBAAC1B2FFB28D2C7B48C48D8519B3FDEE051041
 
 ### 測試方式
 
-1. 兩台都安裝 1.2.0。
+1. 兩台都**以系統管理員權限**安裝 1.2.0。
 2. 在資料夾（或 650 MB 單檔）按右鍵 → **以 LAN-KVM 傳送**。
 3. 看兩端的進度視窗；接收端出現「資料夾已接收／現在可以貼上了」再貼。
 4. 用多選 → **傳送到 → LAN-KVM** 再測一次。

@@ -65,7 +65,9 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 LAN-KVM-Setup-1.2.0.exe
 ```
 
-執行（UAC 按「是」），選 English 或 繁體中文，然後：
+**請以系統管理員權限執行安裝檔**（右鍵 →「以系統管理員身分執行」，或 UAC 按「是」）。
+沒有提權會無法安裝 `Program Files` 下的檔案、SYSTEM 服務與 Explorer 右鍵選單。
+選 English 或 繁體中文，然後：
 
 1. 在 **A** 開啟 LAN-KVM（系統匣圖示 → 開啟設定）。
 2. 重新掃描 → 選 **B** → 配對。
@@ -75,7 +77,7 @@ LAN-KVM-Setup-1.2.0.exe
 安裝程式會建立服務、防火牆規則、開機排程、捷徑與登入自動啟動。
 解除安裝請用 Windows「設定 → 應用程式」。
 
-IT 大量部署可用無聲安裝：
+IT 大量部署可用無聲安裝（請在**已提權**的 PowerShell／命令提示字元執行）：
 
 ```powershell
 LAN-KVM-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
