@@ -715,3 +715,30 @@ Windows 限制（本機實測）：
 - 串流固定 1 MiB chunk，記憶體不隨檔案大小成長
 
 詳細見 `docs/release-notes-v1.2.0.md`。
+
+---
+
+## 29. 2026-12-09：1.2.1 修正一般目錄複製
+
+使用者回報 v1.2.0「複製一般大小的資料夾有問題」。
+
+根因：1.2.0 把一般剪貼簿路徑改回 1.1.15 行為時，`build_frame` 只剩
+`build_file_frame`；而 `build_tree_entries` 早在 1.1.17 改寫成串流時就被移除。
+結果一般 Ctrl+C 複製目錄時：
+
+```
+clipboard files: skipping non-file ...\normal-folder
+clipboard skipped: no readable files
+```
+
+完全不會送出。
+
+1.2.1 修正：
+
+- 補回 1.1.15 相容的 `build_legacy_tree_entries`／`collect_legacy_dir`／
+  `add_legacy_file`：整包 `Frame::Tree`，上限 128 MB／5,000 個項目
+- `build_frame` 遇到含目錄的選取時回到 `Frame::Tree`
+- 新增單元測試：目錄 → `Frame::Tree`、單檔 → `Frame::Files`
+- 串流（「以 LAN-KVM 傳送」）不受影響
+
+詳細見 `docs/release-notes-v1.2.1.md`。

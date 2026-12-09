@@ -783,7 +783,22 @@ fn build_frame(app: &Arc<App>, content: &ClipboardContent) -> Result<Frame> {
             height: *height,
             png: png.clone(),
         },
-        ClipboardContent::Files(paths) => build_file_frame(app, paths)?,
+        ClipboardContent::Files(paths) => {
+            // A normal Explorer copy of a folder must keep working exactly as
+            // in 1.1.15: send the legacy `Tree` frame (128 MB / 5,000 entries).
+            // The chunked stream is only used by the explicit send action.
+            let has_directory = paths.iter().any(|path| {
+                fs::symlink_metadata(path)
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false)
+            });
+            if has_directory {
+                let mut log = |message: String| app.log(message);
+                Frame::Tree(build_legacy_tree_entries(paths, &mut log)?)
+            } else {
+                build_file_frame(app, paths)?
+            }
+        }
         ClipboardContent::Rich { text, formats } => {
             let mut total = 0usize;
             let mut kept = Vec::new();
@@ -819,6 +834,194 @@ fn build_frame(app: &Arc<App>, content: &ClipboardContent) -> Result<Frame> {
             }
         }
     })
+}
+
+/// 1.1.15-compatible whole-tree frame for normal copy/paste: file contents are
+/// read into memory, capped at 128 MB / 5,000 entries. The chunked stream is
+/// reserved for the explicit send action.
+fn build_legacy_tree_entries(
+    paths: &[PathBuf],
+    log: &mut dyn FnMut(String),
+) -> Result<Vec<WireEntry>> {
+    let mut used_roots: HashSet<String> = HashSet::new();
+    let mut entries: Vec<WireEntry> = Vec::new();
+    let mut total = 0usize;
+    let mut skips = SkipLogger::new(log);
+
+    for path in paths {
+        if entries.len() >= MAX_TREE_ENTRIES {
+            skips.skip("clipboard tree: entry limit reached; sending a partial selection".into());
+            break;
+        }
+        if path.file_name().is_none() {
+            skips.skip(format!(
+                "clipboard tree: skipping drive root {}",
+                path.display()
+            ));
+            continue;
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                skips.skip(format!(
+                    "clipboard tree: cannot stat {}: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            skips.skip(format!("clipboard tree: skipping link {}", path.display()));
+            continue;
+        }
+        let root = unique_root_name(path, &mut used_roots);
+        if meta.is_dir() {
+            if is_directory_link(&meta) {
+                skips.skip(format!(
+                    "clipboard tree: skipping directory link {}",
+                    path.display()
+                ));
+                continue;
+            }
+            collect_legacy_dir(path, &root, 1, &mut entries, &mut total, &mut skips);
+        } else if meta.is_file() {
+            add_legacy_file(&mut entries, &mut total, &root, path, &meta, &mut skips);
+        } else {
+            skips.skip(format!(
+                "clipboard tree: skipping special file {}",
+                path.display()
+            ));
+        }
+    }
+    skips.finish();
+
+    if entries.is_empty() {
+        bail!("no readable files in the selection");
+    }
+    Ok(entries)
+}
+
+fn add_legacy_file(
+    entries: &mut Vec<WireEntry>,
+    total: &mut usize,
+    rel: &str,
+    path: &Path,
+    meta: &fs::Metadata,
+    skips: &mut SkipLogger,
+) {
+    let size = meta.len() as usize;
+    if size > MAX_FILES_TOTAL || total.saturating_add(size) > MAX_FILES_TOTAL {
+        skips.skip(format!(
+            "clipboard tree: skipping {} (size limit)",
+            path.display()
+        ));
+        return;
+    }
+    match fs::read(path) {
+        Ok(data) => {
+            if total.saturating_add(data.len()) > MAX_FILES_TOTAL {
+                skips.skip(format!(
+                    "clipboard tree: skipping {} (size limit)",
+                    path.display()
+                ));
+                return;
+            }
+            *total += data.len();
+            entries.push(WireEntry {
+                path: rel.to_string(),
+                data: Some(data),
+            });
+        }
+        Err(err) => skips.skip(format!(
+            "clipboard tree: cannot read {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn collect_legacy_dir(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    entries: &mut Vec<WireEntry>,
+    total: &mut usize,
+    skips: &mut SkipLogger,
+) {
+    if entries.len() >= MAX_TREE_ENTRIES {
+        return;
+    }
+    if depth > MAX_TREE_DEPTH {
+        skips.skip(format!(
+            "clipboard tree: depth limit reached at {}",
+            dir.display()
+        ));
+        return;
+    }
+    entries.push(WireEntry {
+        path: rel.to_string(),
+        data: None,
+    });
+
+    let mut children: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(iter) => iter
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .collect(),
+        Err(err) => {
+            skips.skip(format!(
+                "clipboard tree: cannot list {}: {err}",
+                dir.display()
+            ));
+            return;
+        }
+    };
+    children.sort();
+
+    for child in children {
+        if entries.len() >= MAX_TREE_ENTRIES {
+            skips.skip("clipboard tree: entry limit reached; sending a partial tree".into());
+            return;
+        }
+        let meta = match fs::symlink_metadata(&child) {
+            Ok(meta) => meta,
+            Err(err) => {
+                skips.skip(format!(
+                    "clipboard tree: cannot stat {}: {err}",
+                    child.display()
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            skips.skip(format!("clipboard tree: skipping link {}", child.display()));
+            continue;
+        }
+        let Some(name) = sanitized_component(&child) else {
+            skips.skip(format!(
+                "clipboard tree: skipping unusable name {}",
+                child.display()
+            ));
+            continue;
+        };
+        let child_rel = format!("{rel}/{name}");
+        if meta.is_dir() {
+            if is_directory_link(&meta) {
+                skips.skip(format!(
+                    "clipboard tree: skipping directory link {}",
+                    child.display()
+                ));
+                continue;
+            }
+            collect_legacy_dir(&child, &child_rel, depth + 1, entries, total, skips);
+        } else if meta.is_file() {
+            add_legacy_file(entries, total, &child_rel, &child, &meta, skips);
+        } else {
+            skips.skip(format!(
+                "clipboard tree: skipping special file {}",
+                child.display()
+            ));
+        }
+    }
 }
 
 fn build_file_frame(app: &Arc<App>, paths: &[PathBuf]) -> Result<Frame> {
@@ -2112,6 +2315,23 @@ mod tests {
         assert_eq!(frame_fingerprint(&frame), frame_fingerprint(&decoded));
         assert_eq!(frame_summary(&frame), "tree (1 files, 1 dirs, 1 bytes)");
         assert_eq!(frame_summary(&decoded), frame_summary(&frame));
+    }
+
+    #[test]
+    fn normal_folder_copy_still_uses_the_legacy_tree_frame() {
+        let src = temp_root("legacy-frame");
+        fs::create_dir_all(src.join("album/sub")).unwrap();
+        fs::write(src.join("album/a.txt"), b"a").unwrap();
+        let app = Arc::new(App::new(crate::state::Config::new(), 0, 0, 0, 0, None));
+
+        let folder = build_frame(&app, &ClipboardContent::Files(vec![src.join("album")])).unwrap();
+        assert!(matches!(folder, Frame::Tree(_)), "{folder:?}");
+
+        let file = src.join("album/a.txt");
+        let flat = build_frame(&app, &ClipboardContent::Files(vec![file])).unwrap();
+        assert!(matches!(flat, Frame::Files(_)), "{flat:?}");
+
+        let _ = fs::remove_dir_all(&src);
     }
 
     #[test]

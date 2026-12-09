@@ -1,7 +1,7 @@
-LAN-KVM 1.2.0
+﻿LAN-KVM 1.2.1
 ==========
 
-這是一個**單一安裝檔**：LAN-KVM-Setup-1.2.0.exe
+這是一個**單一安裝檔**：LAN-KVM-Setup-1.2.1.exe
 App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 安裝精靈有 English / 繁體中文可選；程式 UI 預設 English，右上角可切換中文。
 
@@ -13,7 +13,7 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 安裝
 ----
 1. 建議先從系統匣右鍵「停止連線」再安裝（避免升級時中斷遠端控制）。
-2. **以系統管理員權限**執行 LAN-KVM-Setup-1.2.0.exe（右鍵 →「以系統管理員身分執行」，
+2. **以系統管理員權限**執行 LAN-KVM-Setup-1.2.1.exe（右鍵 →「以系統管理員身分執行」，
    或 UAC 按「是」）。沒有提權會無法安裝服務、Program Files 檔案與右鍵選單。
 3. 安裝到 C:\Program Files\LAN-KVM，並自動：
    - 建立防火牆規則：UDP 45870 / 45871 / 45872、TCP 45873（log 回傳）、TCP 45875（剪貼簿）
@@ -75,8 +75,9 @@ App 與 SYSTEM 服務都已內嵌，不需要其他檔案。
 
 跨機剪貼簿
 ----------
-- 任一台複製**文字 / 圖片 / 檔案**，另一台直接貼上；一般複製行為與 1.1.15 相同
+- 任一台複製**文字 / 圖片 / 檔案 / 目錄**，另一台直接貼上；一般複製行為與 1.1.15 相同
   （單次 128 MB、200 個檔案；目錄 128 MB、5,000 個項目）。
+- 1.2.1 修正 1.2.0 一般複製目錄完全沒反應的問題。
 - 在 Excel 框選範圍複製，到另一台貼上會保留表格格式（框線、填色、數字格式、合併儲存格）；
   Word 等富文字內容同樣會帶過去樣式，記事本仍收到純文字。
 - **以 LAN-KVM 傳送**：在檔案或資料夾上按右鍵選「以 LAN-KVM 傳送」，或右鍵 →
@@ -174,7 +175,7 @@ B 先開機 / IP 變更
 
 移除程式
 --------
-- 用 Windows「設定 → 應用程式 → 已安裝的應用程式」找到 **LAN-KVM 1.2.0** 按解除安裝，
+- 用 Windows「設定 → 應用程式 → 已安裝的應用程式」找到 **LAN-KVM 1.2.1** 按解除安裝，
   或執行開始功能表的「解除安裝 LAN-KVM」。
 - 解除安裝會自動：結束常駐程式、移除 SYSTEM 服務、刪除兩個開機排程、
   刪除防火牆規則、移除登入自動啟動。
@@ -205,7 +206,7 @@ B 先開機 / IP 變更
   看 app.log 的 `clipboard received: tree ... [格式清單]` 可確認實際寫入內容。
 - **「以 LAN-KVM 傳送」後貼上仍是舊內容**：串流要先傳完並寫入暫存目錄，完成前貼上
   一定是舊剪貼簿。等進度視窗變成「資料夾已接收／現在可以貼上了」再貼；log 會顯示
-  `clipboard tree: receiving ...`、`clipboard received: tree ...`。兩台都要 `1.2.0`。
+  `clipboard tree: receiving ...`、`clipboard received: tree ...`。兩台都要 `1.2.1`。
 - **一般 Ctrl+C 複製大資料夾沒有反應**：這是刻意的，1.1.15 的一般複製上限是 128 MB。
   請改用右鍵或「傳送到」的「以 LAN-KVM 傳送」。
 - 登入畫面無法控制：確認 sc query LAN-KVM 是 RUNNING，且 service.log 有
@@ -215,5 +216,5 @@ B 先開機 / IP 變更
   2. 登入 B 後 `sc query LAN-KVM` 必須 RUNNING。
   3. `service.log` 要有 `identity announce`、`started session agent`；
      `session.log` 要有 `session agent started`、`winjector prestarted`。
-  4. 若服務不是 RUNNING 或沒有上述 log，重新執行 `LAN-KVM-Setup-1.2.0.exe`。
+  4. 若服務不是 RUNNING 或沒有上述 log，重新執行 `LAN-KVM-Setup-1.2.1.exe`。
 - 安裝失敗：看 %TEMP%\lankvm-setup.log。

@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.1-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,10 +12,13 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.2.0 — explicit "Send with LAN-KVM".** Verified on two Windows 11 machines on a
+> **Status: v1.2.1 — normal folder copy restored.** Verified on two Windows 11 machines on a
 > wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and
 > bidirectional clipboard for text, tables, screenshots, files and folders.
 >
+> v1.2.1 fixes a 1.2.0 regression: copying a normal-sized folder with Ctrl+C did nothing
+> because the legacy whole-tree frame builder had been removed. Normal folder copy works
+> again exactly as in 1.1.15 (128 MB / 5,000 entries).
 > v1.2.0 keeps normal Ctrl+C / Ctrl+V exactly as 1.1.15 (128 MB / 200 files, 5,000 entries for
 > folders) and adds an explicit right-click and SendTo action, **Send with LAN-KVM**. That
 > action streams the selected folder or file to the peer with the 1.1.17 chunk protocol:
@@ -70,7 +73,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.2.0.exe
+LAN-KVM-Setup-1.2.1.exe
 ```
 
 **Run the installer as administrator** (right-click → *Run as administrator*, or accept the
@@ -88,7 +91,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment — run from an **elevated** PowerShell or Command Prompt:
 
 ```powershell
-LAN-KVM-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -123,7 +126,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.0.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.1.exe
 ```
 
 Local checks:
@@ -157,6 +160,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.1.17](docs/release-notes-v1.1.17.md)
 - [Release notes v1.1.18](docs/release-notes-v1.1.18.md)
 - [Release notes v1.2.0](docs/release-notes-v1.2.0.md)
+- [Release notes v1.2.1](docs/release-notes-v1.2.1.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
