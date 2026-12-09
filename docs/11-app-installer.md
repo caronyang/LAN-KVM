@@ -259,7 +259,7 @@ dist-app/
   README.txt
 ```
 
-> **`1.2.1` 是目前版本**（修正 1.2.0 的一般目錄複製；`v1.2.0` 已發佈）。
+> **`1.2.1` 是目前版本**（修正 1.2.0 的一般目錄複製；公開 release `v1.2.1`）。
 > `v1.0.0` 是首個公開發佈版。建置方式與安裝/解除安裝細節見
 > [`docs/14-bilingual-and-inno.md`](14-bilingual-and-inno.md)、
 > [`docs/15-latency-and-reconnect.md`](15-latency-and-reconnect.md)。
