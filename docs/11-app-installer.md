@@ -260,7 +260,7 @@ dist-app/
   README.txt
 ```
 
-> **`1.2.2` 是目前版本**（修正被控端按鍵卡住／單擊變拖拉）。
+> **`1.2.2` 是目前版本**（修正被控端按鍵卡住／單擊變拖拉；公開 release `v1.2.2`）。
 > `v1.0.0` 是首個公開發佈版。建置方式與安裝/解除安裝細節見
 > [`docs/14-bilingual-and-inno.md`](14-bilingual-and-inno.md)、
 > [`docs/15-latency-and-reconnect.md`](15-latency-and-reconnect.md)。
