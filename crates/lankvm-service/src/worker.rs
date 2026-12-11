@@ -203,6 +203,9 @@ fn injector_main(rx: Receiver<InjectEvent>, desktop: String, desktop_handle: isi
 
     let mut pressed: HashSet<(u16, bool)> = HashSet::new();
     let mut shift_down = false;
+    // Mouse buttons currently injected as down, so they can be released when
+    // control ends instead of leaving a drag behind.
+    let mut buttons = 0u32;
     let mut pending: Option<InjectEvent> = None;
     loop {
         let event = match pending.take() {
@@ -237,8 +240,10 @@ fn injector_main(rx: Receiver<InjectEvent>, desktop: String, desktop_handle: isi
                             InjectEvent::Motion { dx, dy },
                             &mut pressed,
                             &mut shift_down,
+                            &mut buttons,
                         );
                         release_keys(&mut pressed);
+                        release_buttons(&mut buttons);
                         return;
                     }
                 }
@@ -248,13 +253,15 @@ fn injector_main(rx: Receiver<InjectEvent>, desktop: String, desktop_handle: isi
                 InjectEvent::Motion { dx, dy },
                 &mut pressed,
                 &mut shift_down,
+                &mut buttons,
             );
             continue;
         }
 
-        apply(&desktop, event, &mut pressed, &mut shift_down);
+        apply(&desktop, event, &mut pressed, &mut shift_down, &mut buttons);
     }
     release_keys(&mut pressed);
+    release_buttons(&mut buttons);
 }
 
 fn apply(
@@ -262,11 +269,13 @@ fn apply(
     event: InjectEvent,
     pressed: &mut HashSet<(u16, bool)>,
     shift_down: &mut bool,
+    buttons: &mut u32,
 ) {
     INJECT_COUNT.fetch_add(1, Ordering::Relaxed);
     match event {
         InjectEvent::Switch { ratio, entry_edge } => {
             release_keys(pressed);
+            release_buttons(buttons);
             *shift_down = false;
             inject::clear_fail_streak();
             match win::virtual_bounds() {
@@ -306,6 +315,14 @@ fn apply(
         InjectEvent::Button { button, down } => {
             let ok = win::mouse_button(button, down);
             inject::note_result(ok);
+            if ok && (1..=5).contains(&button) {
+                let bit = 1 << (button - 1);
+                if down {
+                    *buttons |= bit;
+                } else {
+                    *buttons &= !bit;
+                }
+            }
             if !ok {
                 log_inject_failure(desktop, "Button");
             }
@@ -381,6 +398,7 @@ fn apply(
             inject::clear_fail_streak();
             log("session", format!("{desktop}: inject Release"));
             release_keys(pressed);
+            release_buttons(buttons);
             *shift_down = false;
         }
     }
@@ -418,6 +436,17 @@ fn release_keys(pressed: &mut HashSet<(u16, bool)>) {
     for (scan, extended) in pressed.drain() {
         let _ = win::key_scancode(scan, false, extended);
     }
+}
+
+/// Releases every mouse button this injector left down. A lost button-up
+/// packet would otherwise leave the desktop dragging on every later move.
+fn release_buttons(buttons: &mut u32) {
+    for button in 1..=5u8 {
+        if *buttons & (1 << (button - 1)) != 0 {
+            let _ = win::mouse_button(button, false);
+        }
+    }
+    *buttons = 0;
 }
 
 pub fn take_counts() -> (u64, u64, u64, u64) {

@@ -742,3 +742,26 @@ clipboard skipped: no readable files
 - 串流（「以 LAN-KVM 傳送」）不受影響
 
 詳細見 `docs/release-notes-v1.2.1.md`。
+
+---
+
+## 30. 2026-12-11：1.2.2 被控端按鍵同步
+
+使用者回報在 B（被控端）操作時「單擊有時變成拖拉」、移動卡卡的。
+
+根因：輸入走無重傳的 UDP。Button up 封包遺失、或在按下與放開之間控制權被收回時，
+B 的滑鼠鍵會一直停在按下狀態，之後所有移動都變成拖拉。原本的 `InjectEvent::Release`
+只釋放鍵盤按鍵，沒有釋放滑鼠鍵。
+
+1.2.2 修正：
+
+- `lankvm-net` 新增 `FLAG_BUTTON_STATE`（bit 9）：Motion 與 Ping 封包的 `c` 帶主控端目前
+  按下的按鍵遮罩（左／右／中／X1／X2）
+- 主控端在 hook 中追蹤實際按鍵，Switch 時用 `GetAsyncKeyState` 補齊跨邊界前已按下的鍵，
+  控制結束時歸零
+- 被控端 `ButtonSync`：遺失的 down 立即補按；up 只有在遮罩連續 250 ms 為放開後才釋放，
+  **正常拖拉全程遮罩都維持按下，不會被瞬間打斷**
+- injector（含 Winlogon helper）追蹤已注入的按鍵，在 Switch、Release 與退出時一律釋放
+- 新增單元測試：立即按下、拖拉中不釋放、放開需 grace、遺失 down 會補上
+
+詳細見 `docs/release-notes-v1.2.2.md`。

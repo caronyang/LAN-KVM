@@ -20,13 +20,14 @@ use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lankvm_core::{Edge, Point, Rect};
 use lankvm_input::{at_edge, EdgeDetector};
-use lankvm_net::{Packet, PacketKind, FLAG_RELEASE_POSITION};
+use lankvm_net::{Packet, PacketKind, FLAG_BUTTON_STATE, FLAG_RELEASE_POSITION};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_Q, VK_R, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_Q, VK_R, VK_RBUTTON,
+    VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
@@ -108,6 +109,49 @@ static MODS_DOWN: AtomicU32 = AtomicU32::new(0);
 const MOD_CTRL: u32 = 0x1;
 const MOD_ALT: u32 = 0x2;
 const MOD_SHIFT: u32 = 0x4;
+
+/// Physical mouse buttons currently held, as seen by the hook. Sent with
+/// motion and ping packets so the client can repair a lost up/down packet.
+static BUTTON_MASK: AtomicU32 = AtomicU32::new(0);
+const BTN_LEFT: u32 = 1;
+const BTN_RIGHT: u32 = 1 << 1;
+const BTN_MIDDLE: u32 = 1 << 2;
+const BTN_X1: u32 = 1 << 3;
+const BTN_X2: u32 = 1 << 4;
+
+fn note_button(button: u8, down: bool) {
+    let bit = match button {
+        1 => BTN_LEFT,
+        2 => BTN_RIGHT,
+        3 => BTN_MIDDLE,
+        4 => BTN_X1,
+        5 => BTN_X2,
+        _ => return,
+    };
+    if down {
+        BUTTON_MASK.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        BUTTON_MASK.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+/// Physical button state at the moment control starts. The hook did not see
+/// a button that was already held before the edge was crossed.
+fn seed_buttons() {
+    let mut mask = 0u32;
+    for (vk, bit) in [
+        (VK_LBUTTON, BTN_LEFT),
+        (VK_RBUTTON, BTN_RIGHT),
+        (VK_MBUTTON, BTN_MIDDLE),
+        (VK_XBUTTON1, BTN_X1),
+        (VK_XBUTTON2, BTN_X2),
+    ] {
+        if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+            mask |= bit;
+        }
+    }
+    BUTTON_MASK.store(mask, Ordering::Relaxed);
+}
 
 /// Bit 0: Shift is down. Bit 1: the master actually reported the state.
 /// Old peers send flags == 0, which must not be read as "Shift up".
@@ -528,6 +572,11 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 seq = seq.wrapping_add(1);
                 packet.a = dx.clamp(-2000, 2000);
                 packet.b = dy.clamp(-2000, 2000);
+                // Piggyback the held-button mask: if an up packet was lost,
+                // the client releases the button on the next motion instead of
+                // dragging everything it touches.
+                packet.flags = FLAG_BUTTON_STATE;
+                packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
                 if let Err(err) = socket.send(&packet.encode()) {
                     eprintln!("[net] send failed: {err}");
                 } else {
@@ -596,6 +645,9 @@ fn send_ping(socket: &UdpSocket) {
     // Timestamp taken right before the send, so RTT is not inflated by any
     // queueing on our side.
     packet.a = now_ms() as i32;
+    // Repair a stuck button even while the pointer is not moving.
+    packet.flags = FLAG_BUTTON_STATE;
+    packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
     if socket.send(&packet.encode()).is_ok() {
         TX_PACKETS.fetch_add(1, Ordering::Relaxed);
     }
@@ -847,32 +899,29 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let message = wparam as u32;
             match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                    send_event(Event::Button {
-                        button: 1,
-                        down: message == WM_LBUTTONDOWN,
-                    });
+                    let down = message == WM_LBUTTONDOWN;
+                    note_button(1, down);
+                    send_event(Event::Button { button: 1, down });
                     return 1;
                 }
                 WM_RBUTTONDOWN | WM_RBUTTONUP => {
-                    send_event(Event::Button {
-                        button: 2,
-                        down: message == WM_RBUTTONDOWN,
-                    });
+                    let down = message == WM_RBUTTONDOWN;
+                    note_button(2, down);
+                    send_event(Event::Button { button: 2, down });
                     return 1;
                 }
                 WM_MBUTTONDOWN | WM_MBUTTONUP => {
-                    send_event(Event::Button {
-                        button: 3,
-                        down: message == WM_MBUTTONDOWN,
-                    });
+                    let down = message == WM_MBUTTONDOWN;
+                    note_button(3, down);
+                    send_event(Event::Button { button: 3, down });
                     return 1;
                 }
                 WM_XBUTTONDOWN | WM_XBUTTONUP => {
                     let xbutton = ((event.mouseData >> 16) & 0xFFFF) as u8;
-                    send_event(Event::Button {
-                        button: if xbutton == 2 { 5 } else { 4 },
-                        down: message == WM_XBUTTONDOWN,
-                    });
+                    let button = if xbutton == 2 { 5 } else { 4 };
+                    let down = message == WM_XBUTTONDOWN;
+                    note_button(button, down);
+                    send_event(Event::Button { button, down });
                     return 1;
                 }
                 WM_MOUSEWHEEL => {
@@ -1172,6 +1221,7 @@ fn do_switch(cursor: Point, bounds: Rect) {
         mods |= MOD_SHIFT;
     }
     MODS_DOWN.store(mods, Ordering::SeqCst);
+    seed_buttons();
     LAST_SEEN_MS.store(now_ms(), Ordering::SeqCst);
     // Start from a clean accumulator: the click that crossed the edge should
     // not be replayed as remote motion.
@@ -1205,6 +1255,7 @@ fn do_release(reason: &'static str) {
     send_event(Event::Release { reason });
     win::release_clip();
     MODS_DOWN.store(0, Ordering::SeqCst);
+    BUTTON_MASK.store(0, Ordering::SeqCst);
     PENDING_DX.store(0, Ordering::SeqCst);
     PENDING_DY.store(0, Ordering::SeqCst);
     MOTION_DIRTY.store(false, Ordering::SeqCst);

@@ -51,6 +51,8 @@ fn process_connection(stream: &mut TcpStream) {
     let mut frame = [0u8; 16];
     let mut failures = 0u32;
     let mut shift_down = false;
+    // Buttons injected as down, so they can be released when control ends.
+    let mut buttons = 0u32;
 
     loop {
         match stream.read_exact(&mut frame) {
@@ -81,7 +83,20 @@ fn process_connection(stream: &mut TcpStream) {
                 true
             }
             2 => win::move_relative(a, b),
-            3 => win::mouse_button(a as u8, b != 0),
+            3 => {
+                let button = a as u8;
+                let down = b != 0;
+                let ok = win::mouse_button(button, down);
+                if ok && (1..=5).contains(&button) {
+                    let bit = 1 << (button - 1);
+                    if down {
+                        buttons |= bit;
+                    } else {
+                        buttons &= !bit;
+                    }
+                }
+                ok
+            }
             4 => {
                 let scan = a as u16;
                 let down = b != 0;
@@ -122,6 +137,7 @@ fn process_connection(stream: &mut TcpStream) {
             5 => win::wheel(a, b != 0),
             6 => {
                 release_keys(&mut pressed);
+                release_buttons(&mut buttons);
                 shift_down = false;
                 true
             }
@@ -145,12 +161,22 @@ fn process_connection(stream: &mut TcpStream) {
     }
 
     release_keys(&mut pressed);
+    release_buttons(&mut buttons);
 }
 
 fn release_keys(pressed: &mut HashSet<(u16, bool)>) {
     for (scan, extended) in pressed.drain() {
         let _ = win::key_scancode(scan, false, extended);
     }
+}
+
+fn release_buttons(buttons: &mut u32) {
+    for button in 1..=5u8 {
+        if *buttons & (1 << (button - 1)) != 0 {
+            let _ = win::mouse_button(button, false);
+        }
+    }
+    *buttons = 0;
 }
 
 #[cfg(windows)]

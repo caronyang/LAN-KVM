@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lankvm_input::ReturnPush;
-use lankvm_net::{Packet, PacketKind, FLAG_RELEASE_POSITION};
+use lankvm_net::{Packet, PacketKind, BUTTON_MASK_ALL, FLAG_BUTTON_STATE, FLAG_RELEASE_POSITION};
 
 use crate::desktop;
 use crate::inject::{self, submit, InjectEvent};
@@ -47,6 +47,10 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
     let mut seq = 0u32;
     let mut last_hello = false;
     let mut controlled = false;
+    // Buttons this client believes it has injected as down. Kept in sync with
+    // the master's mask so a lost packet cannot leave a button stuck, while a
+    // real drag keeps the bit set and is never cut off.
+    let mut buttons = ButtonSync::new();
     let mut entry_edge = 1i32;
     let mut edge_push = ReturnPush::new(release_px);
     let mut bounds = None;
@@ -159,6 +163,9 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             PacketKind::Switch => {
                 entry_edge = packet.b.clamp(1, 2);
                 edge_push.reset();
+                // A new control session starts with no buttons held; the
+                // injector also releases any leftovers.
+                buttons.reset();
                 controlled = true;
                 bounds = win::virtual_bounds().ok();
                 let ratio = packet.a.clamp(0, 65_535) as u16;
@@ -173,6 +180,11 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             PacketKind::Motion => {
                 if !controlled {
                     continue;
+                }
+                // Repair a button whose down/up packet was lost. Without this
+                // a single click can turn into an endless drag.
+                if packet.flags & FLAG_BUTTON_STATE != 0 {
+                    buttons.observe(packet.c as u32, Instant::now(), RELEASE_GRACE);
                 }
                 // Hand back only when the real cursor is at the entry edge and
                 // is being pushed further outward. The old code summed every
@@ -222,10 +234,10 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Button => {
                 if controlled {
-                    submit(InjectEvent::Button {
-                        button: packet.a as u8,
-                        down: packet.b != 0,
-                    });
+                    let button = packet.a as u8;
+                    let down = packet.b != 0;
+                    buttons.button(button, down);
+                    submit(InjectEvent::Button { button, down });
                 }
             }
             PacketKind::Key => {
@@ -249,11 +261,16 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Release => {
                 controlled = false;
+                buttons.reset();
                 inject::clear_fail_streak();
                 submit(InjectEvent::Release);
                 log("session", "release received from master");
             }
             PacketKind::Ping => {
+                if controlled && packet.flags & FLAG_BUTTON_STATE != 0 {
+                    // Also repairs a stuck button while the pointer is still.
+                    buttons.observe(packet.c as u32, Instant::now(), RELEASE_GRACE);
+                }
                 let mut pong = Packet::new(PacketKind::Pong, seq);
                 seq = seq.wrapping_add(1);
                 pong.a = packet.a;
@@ -278,6 +295,73 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             "UDP client ended unexpectedly; exiting session agent",
         );
         std::process::exit(1);
+    }
+}
+
+/// How long the master's mask must stay "up" before a held button is
+/// released. A real drag keeps the bit set, so it is never cut off by one
+/// stale sample; a genuinely lost up packet is repaired after this delay.
+const RELEASE_GRACE: Duration = Duration::from_millis(250);
+
+/// Tracks which mouse buttons this client has injected as down and repairs
+/// them from the master's button mask.
+struct ButtonSync {
+    held: u32,
+    last_mask: u32,
+    mask_since: Instant,
+}
+
+impl ButtonSync {
+    fn new() -> Self {
+        Self {
+            held: 0,
+            last_mask: 0,
+            mask_since: Instant::now(),
+        }
+    }
+
+    /// Presses are immediate (a lost down would otherwise drop input);
+    /// releases wait for `grace` so a real drag is not cut off.
+    fn observe(&mut self, mask: u32, now: Instant, grace: Duration) {
+        let mask = mask & BUTTON_MASK_ALL;
+        if mask != self.last_mask {
+            self.last_mask = mask;
+            self.mask_since = now;
+        }
+        for button in 1..=5u8 {
+            let bit = 1 << (button - 1);
+            let want = mask & bit != 0;
+            let have = self.held & bit != 0;
+            if want && !have {
+                submit(InjectEvent::Button { button, down: true });
+                self.held |= bit;
+            } else if !want && have && now.duration_since(self.mask_since) >= grace {
+                submit(InjectEvent::Button {
+                    button,
+                    down: false,
+                });
+                self.held &= !bit;
+            }
+        }
+    }
+
+    /// Explicit button event from the master: applied as-is.
+    fn button(&mut self, button: u8, down: bool) {
+        if !(1..=5).contains(&button) {
+            return;
+        }
+        let bit = 1 << (button - 1);
+        if down {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.held = 0;
+        self.last_mask = 0;
+        self.mask_since = Instant::now();
     }
 }
 
@@ -314,4 +398,62 @@ fn is_ignorable_udp_error(err: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn button_sync_presses_immediately_and_releases_after_grace() {
+        let (tx, rx) = channel();
+        inject::set_sender(tx);
+
+        let mut sync = ButtonSync::new();
+        let start = Instant::now();
+        sync.observe(0b001, start, RELEASE_GRACE);
+        assert_eq!(sync.held, 0b001);
+
+        // A real drag keeps the bit set: nothing is released, ever.
+        sync.observe(0b001, start + Duration::from_secs(5), RELEASE_GRACE);
+        assert_eq!(sync.held, 0b001);
+
+        // The up arrives: the mask has been 0 for less than the grace.
+        sync.observe(0, start + Duration::from_secs(6), RELEASE_GRACE);
+        assert_eq!(sync.held, 0b001);
+
+        // Still 0 after the grace: released.
+        sync.observe(0, start + Duration::from_secs(7), RELEASE_GRACE);
+        assert_eq!(sync.held, 0);
+
+        // A lost down is replayed on the next mask.
+        sync.observe(0b010, start + Duration::from_secs(8), RELEASE_GRACE);
+        assert_eq!(sync.held, 0b010);
+
+        let events: Vec<InjectEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[0],
+            InjectEvent::Button {
+                button: 1,
+                down: true
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            InjectEvent::Button {
+                button: 1,
+                down: false
+            }
+        ));
+        assert!(matches!(
+            events[2],
+            InjectEvent::Button {
+                button: 2,
+                down: true
+            }
+        ));
+        inject::clear_sender();
+    }
 }
