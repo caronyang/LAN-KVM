@@ -98,6 +98,11 @@ static MOTION_DIRTY: AtomicBool = AtomicBool::new(false);
 /// Diagnostics for the 5-second `[net]` line.
 static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+/// Button diagnostics: packets sent, and how many clicks needed a motion
+/// flush before/after the settle wait.
+static BUTTONS_SENT: AtomicU64 = AtomicU64::new(0);
+static BUTTON_MOTION_BEFORE: AtomicU64 = AtomicU64::new(0);
+static BUTTON_MOTION_AFTER: AtomicU64 = AtomicU64::new(0);
 static RTT_MAX_WINDOW: AtomicU64 = AtomicU64::new(0);
 static LAST_RTT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RTT_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -553,7 +558,7 @@ pub fn run_client(port: u16, seconds: u64, release_px: i32) -> Result<()> {
 /// Sends any accumulated raw motion now, regardless of the 4 ms coalescing
 /// cadence. Used before button/wheel events so they land at the new pointer
 /// position instead of the previous one.
-fn flush_pending_motion(socket: &UdpSocket, seq: &mut u32, last_motion: &mut Instant) {
+fn flush_pending_motion(socket: &UdpSocket, seq: &mut u32, last_motion: &mut Instant) -> bool {
     let dx = PENDING_DX.swap(0, Ordering::SeqCst);
     let dy = PENDING_DY.swap(0, Ordering::SeqCst);
     MOTION_DIRTY.store(false, Ordering::SeqCst);
@@ -561,21 +566,23 @@ fn flush_pending_motion(socket: &UdpSocket, seq: &mut u32, last_motion: &mut Ins
     if PENDING_DX.load(Ordering::SeqCst) != 0 || PENDING_DY.load(Ordering::SeqCst) != 0 {
         MOTION_DIRTY.store(true, Ordering::SeqCst);
     }
-    if dx != 0 || dy != 0 {
-        let mut packet = Packet::new(PacketKind::Motion, *seq);
-        *seq = (*seq).wrapping_add(1);
-        packet.a = dx.clamp(-2000, 2000);
-        packet.b = dy.clamp(-2000, 2000);
-        // Piggyback the held-button mask so a lost up is still released.
-        packet.flags = FLAG_BUTTON_STATE;
-        packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
-        if let Err(err) = socket.send(&packet.encode()) {
-            eprintln!("[net] send failed: {err}");
-        } else {
-            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
-        }
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    let mut packet = Packet::new(PacketKind::Motion, *seq);
+    *seq = (*seq).wrapping_add(1);
+    packet.a = dx.clamp(-2000, 2000);
+    packet.b = dy.clamp(-2000, 2000);
+    // Piggyback the held-button mask so a lost up is still released.
+    packet.flags = FLAG_BUTTON_STATE;
+    packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
+    if let Err(err) = socket.send(&packet.encode()) {
+        eprintln!("[net] send failed: {err}");
+    } else {
+        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
     }
     *last_motion = Instant::now();
+    true
 }
 
 fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
@@ -589,7 +596,7 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
             && MOTION_DIRTY.load(Ordering::SeqCst)
             && last_motion.elapsed() >= MOTION_INTERVAL
         {
-            flush_pending_motion(&socket, &mut seq, &mut last_motion);
+            let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
         }
 
         let event = match rx.recv_timeout(Duration::from_millis(2)) {
@@ -597,6 +604,7 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
+        let is_button = matches!(&event, Event::Button { .. });
         let mut packet = match event {
             Event::Hello => Packet::new(PacketKind::Hello, seq),
             Event::Switch { ratio, entry_edge } => {
@@ -611,9 +619,16 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 // thread a moment, then flush again; otherwise the click is
                 // injected at the previous cursor position and misses its
                 // target.
-                flush_pending_motion(&socket, &mut seq, &mut last_motion);
-                thread::sleep(Duration::from_millis(6));
-                flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                let before = flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                thread::sleep(Duration::from_millis(4));
+                let after = flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                BUTTONS_SENT.fetch_add(1, Ordering::Relaxed);
+                if before {
+                    BUTTON_MOTION_BEFORE.fetch_add(1, Ordering::Relaxed);
+                }
+                if after {
+                    BUTTON_MOTION_AFTER.fetch_add(1, Ordering::Relaxed);
+                }
                 let mut p = Packet::new(PacketKind::Button, seq);
                 p.a = button as i32;
                 p.b = down as i32;
@@ -633,9 +648,9 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 p
             }
             Event::Wheel { delta, horizontal } => {
-                flush_pending_motion(&socket, &mut seq, &mut last_motion);
-                thread::sleep(Duration::from_millis(6));
-                flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                thread::sleep(Duration::from_millis(4));
+                let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
                 let mut p = Packet::new(PacketKind::Wheel, seq);
                 p.a = delta;
                 p.b = horizontal as i32;
@@ -649,10 +664,18 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
         };
         packet.seq = seq;
         seq = seq.wrapping_add(1);
-        if let Err(err) = socket.send(&packet.encode()) {
-            eprintln!("[net] send failed: {err}");
-        } else {
-            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        let encoded = packet.encode();
+        // Button packets are tiny and idempotent (same sequence number), so
+        // send a few copies: losing one click to a brief network hiccup is
+        // much worse than a few extra 28-byte datagrams. The client ignores
+        // duplicate or stale button sequences.
+        let copies = if is_button { 3 } else { 1 };
+        for _ in 0..copies {
+            if let Err(err) = socket.send(&encoded) {
+                eprintln!("[net] send failed: {err}");
+            } else {
+                TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -822,6 +845,9 @@ fn heartbeat_loop(socket: UdpSocket, stop: Arc<AtomicBool>) {
             let raw = RAW_EVENTS.swap(0, Ordering::Relaxed) / 5;
             let tx = TX_PACKETS.swap(0, Ordering::Relaxed);
             let rx = RX_PACKETS.swap(0, Ordering::Relaxed);
+            let buttons = BUTTONS_SENT.swap(0, Ordering::Relaxed);
+            let pre = BUTTON_MOTION_BEFORE.swap(0, Ordering::Relaxed);
+            let post = BUTTON_MOTION_AFTER.swap(0, Ordering::Relaxed);
             let max_rtt = RTT_MAX_WINDOW.swap(0, Ordering::Relaxed);
             let last_rtt = LAST_RTT_MS.load(Ordering::Relaxed);
             let last = LAST_SEEN_MS.load(Ordering::Relaxed);
@@ -834,7 +860,7 @@ fn heartbeat_loop(socket: UdpSocket, stop: Arc<AtomicBool>) {
                 plog!("[master] remote motion {motion}/s");
             }
             plog!(
-                "[net] tx={tx} rx={rx} rtt={last_rtt}ms rtt_max={max_rtt}ms motion={motion}/s raw={raw}/s silent={age}ms remote={}",
+                "[net] tx={tx} rx={rx} rtt={last_rtt}ms rtt_max={max_rtt}ms motion={motion}/s raw={raw}/s silent={age}ms remote={} btn={buttons} pre={pre} post={post}",
                 REMOTE.load(Ordering::SeqCst)
             );
         }

@@ -257,6 +257,23 @@ UDP 沒有重傳，但點擊失效不是封包遺失：主控端 `sender_loop` �
 - 明確 Button 事件由 `ButtonSync::button` 去重；跨邊界前已按住的鍵在 Switch 後以明確
   Button down 重送
 
+### 1.15 點擊暫留與按鍵重送（v1.2.4）
+
+1.2.3 之後仍有偶發第一次點擊失敗。原因是主控端送出 Button 後，最後一個 raw input
+WM_INPUT 可能仍在佇列，移動封包晚幾毫秒才送出；以及短暫停頓時 Button 封包可能遺失。
+
+1.2.4：
+
+- 被控端 `DelayedButtons`：Button 封包先放進佇列 8 ms，期間到達的 Motion 立即
+  `submit`，到期才套用 Button；`Key`／`Wheel` 前先 flush 保持順序，`Switch`／`Release`
+  清除
+- 主控端 Button 封包連送 3 份，共用同一個 `seq`；被控端 `accept_button_seq` 以
+  wrapping 比較忽略重複與過期副本
+- `flush_pending_motion` 只在實際送出移動時更新 `last_motion`，按鍵後剩下的移動下個
+  迴圈立刻送出
+- 5 秒 `[net]` 行：主控端 `btn/pre/post`，被控端 `btnpkts/late`，可看出點擊是否有
+  待送移動被 flush、或按鍵暫留期間有多少移動先到
+
 ---
 
 ## 2. 控制端游標隱藏

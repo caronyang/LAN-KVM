@@ -4,6 +4,7 @@
 //! only to prove that the SYSTEM agent can inject input on the active desktop
 //! (including Winlogon). Production will use QUIC/TLS + pairing.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +52,8 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
     // the master's mask so a lost packet cannot leave a button stuck, while a
     // real drag keeps the bit set and is never cut off.
     let mut buttons = ButtonSync::new();
+    let mut delayed_buttons = DelayedButtons::new();
+    let mut read_timeout = Duration::from_millis(100);
     let mut entry_edge = 1i32;
     let mut edge_push = ReturnPush::new(release_px);
     let mut bounds = None;
@@ -66,16 +69,37 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
     let mut last_stats = Instant::now();
     let mut rx_packets = 0u64;
     let mut max_gap_ms = 0u64;
+    let mut btn_packets = 0u64;
+    let mut late_motions = 0u64;
 
     while !stop.load(Ordering::SeqCst) {
+        delayed_buttons.pop_due(Instant::now(), &mut buttons);
+        // Wake up on time to inject a settled click even when no packet
+        // arrives in between.
+        let desired_timeout = match delayed_buttons.next_due() {
+            Some(due) => due
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(1)),
+            None => Duration::from_millis(100),
+        };
+        if desired_timeout != read_timeout {
+            let _ = socket.set_read_timeout(Some(desired_timeout));
+            read_timeout = desired_timeout;
+        }
+
         if last_stats.elapsed() >= Duration::from_secs(5) {
             last_stats = Instant::now();
             log(
                 "session",
-                format!("[net] rx={rx_packets} max_gap={max_gap_ms}ms controlled={controlled}"),
+                format!(
+                    "[net] rx={rx_packets} max_gap={max_gap_ms}ms controlled={controlled} btnpkts={btn_packets} late={late_motions}"
+                ),
             );
             rx_packets = 0;
             max_gap_ms = 0;
+            btn_packets = 0;
+            late_motions = 0;
         }
 
         // Unsolicited keepalive: the master's timeout must not depend on its
@@ -100,6 +124,7 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
         if gen != last_desktop_gen {
             last_desktop_gen = gen;
             edge_push.reset();
+            delayed_buttons.clear();
             log("session", "desktop changed -> edge accumulator reset");
         }
 
@@ -109,6 +134,7 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
         if controlled && last_packet.elapsed() > Duration::from_secs(15) {
             controlled = false;
             edge_push.reset();
+            delayed_buttons.clear();
             submit(InjectEvent::Release);
             if let Some(addr) = master_addr {
                 let mut release = Packet::new(PacketKind::Release, seq);
@@ -165,6 +191,7 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                 edge_push.reset();
                 // A new control session starts with no buttons held; the
                 // injector also releases any leftovers.
+                delayed_buttons.clear();
                 buttons.reset();
                 controlled = true;
                 bounds = win::virtual_bounds().ok();
@@ -222,6 +249,11 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                     );
                     continue;
                 }
+                // A motion arriving while a click is waiting out its settle
+                // window is applied before the click; count those rescues.
+                if delayed_buttons.has_pending() {
+                    late_motions += 1;
+                }
                 submit(InjectEvent::Motion {
                     dx: packet.a,
                     dy: packet.b,
@@ -235,17 +267,15 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Button => {
                 if controlled {
-                    let button = packet.a as u8;
-                    let down = packet.b != 0;
-                    // Duplicate presses/releases (e.g. from a repeated packet)
-                    // are skipped; the injected state already matches.
-                    if buttons.button(button, down) {
-                        submit(InjectEvent::Button { button, down });
-                    }
+                    // Delay the click briefly; a Motion packet sent just after
+                    // this button can still arrive and must be applied first.
+                    btn_packets += 1;
+                    delayed_buttons.push(Instant::now(), packet.seq, packet.a as u8, packet.b != 0);
                 }
             }
             PacketKind::Key => {
                 if controlled {
+                    delayed_buttons.flush(&mut buttons);
                     submit(InjectEvent::Key {
                         scan: packet.a as u16,
                         down: packet.b != 0,
@@ -257,6 +287,7 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Wheel => {
                 if controlled {
+                    delayed_buttons.flush(&mut buttons);
                     submit(InjectEvent::Wheel {
                         delta: packet.a,
                         horizontal: packet.b != 0,
@@ -265,6 +296,7 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Release => {
                 controlled = false;
+                delayed_buttons.clear();
                 buttons.reset();
                 inject::clear_fail_streak();
                 submit(InjectEvent::Release);
@@ -313,6 +345,10 @@ struct ButtonSync {
     held: u32,
     last_mask: u32,
     mask_since: Instant,
+    /// Highest Button packet sequence applied. Duplicate copies of a button
+    /// packet (sent for loss tolerance) and stale packets that arrive out of
+    /// order are ignored.
+    last_button_seq: Option<u32>,
 }
 
 impl ButtonSync {
@@ -321,7 +357,18 @@ impl ButtonSync {
             held: 0,
             last_mask: 0,
             mask_since: Instant::now(),
+            last_button_seq: None,
         }
+    }
+
+    fn accept_button_seq(&mut self, seq: u32) -> bool {
+        if let Some(last) = self.last_button_seq {
+            if (seq.wrapping_sub(last) as i32) <= 0 {
+                return false;
+            }
+        }
+        self.last_button_seq = Some(seq);
+        true
     }
 
     /// Releases buttons whose up packet was lost. The mask must stay "up" for
@@ -373,6 +420,66 @@ impl ButtonSync {
         self.held = 0;
         self.last_mask = 0;
         self.mask_since = Instant::now();
+        self.last_button_seq = None;
+    }
+}
+
+/// Short delay before injecting an explicit button event. The master sends
+/// motion before the click, but a raw-input message can still be processed a
+/// few ms after the button packet; applying any Motion that arrives during this
+/// window first keeps the click at the current pointer position.
+const CLICK_SETTLE: Duration = Duration::from_millis(8);
+
+struct DelayedButtons {
+    queue: VecDeque<(Instant, u32, u8, bool)>,
+}
+
+impl DelayedButtons {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, now: Instant, seq: u32, button: u8, down: bool) {
+        self.queue
+            .push_back((now + CLICK_SETTLE, seq, button, down));
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.queue.front().map(|entry| entry.0)
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    /// Applies entries whose settle time has passed, in arrival order.
+    fn pop_due(&mut self, now: Instant, buttons: &mut ButtonSync) {
+        while let Some(&(due, seq, button, down)) = self.queue.front() {
+            if due > now {
+                break;
+            }
+            self.queue.pop_front();
+            apply_button(buttons, seq, button, down);
+        }
+    }
+
+    /// Applies everything now, preserving order before a non-motion event.
+    fn flush(&mut self, buttons: &mut ButtonSync) {
+        while let Some((_, seq, button, down)) = self.queue.pop_front() {
+            apply_button(buttons, seq, button, down);
+        }
+    }
+}
+
+fn apply_button(buttons: &mut ButtonSync, seq: u32, button: u8, down: bool) {
+    if buttons.accept_button_seq(seq) && buttons.button(button, down) {
+        submit(InjectEvent::Button { button, down });
     }
 }
 
@@ -416,6 +523,48 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    // Tests that install the global inject sender must not overlap.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn button_sequences_reject_duplicates_and_stale_packets() {
+        let mut sync = ButtonSync::new();
+        assert!(sync.accept_button_seq(10));
+        assert!(!sync.accept_button_seq(10)); // duplicate copy
+        assert!(sync.accept_button_seq(12));
+        assert!(!sync.accept_button_seq(10)); // late copy of an older press
+        assert!(sync.accept_button_seq(13));
+        sync.reset();
+        assert!(sync.accept_button_seq(1));
+    }
+
+    #[test]
+    fn delayed_buttons_wait_for_the_settle_window() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (tx, rx) = channel();
+        inject::set_sender(tx);
+
+        let mut sync = ButtonSync::new();
+        let mut delayed = DelayedButtons::new();
+        let start = Instant::now();
+        delayed.push(start, 1, 1, true);
+        delayed.pop_due(start + Duration::from_millis(1), &mut sync);
+        assert_eq!(sync.held, 0);
+        delayed.pop_due(start + CLICK_SETTLE + Duration::from_millis(1), &mut sync);
+        assert_eq!(sync.held, 1);
+
+        let events: Vec<InjectEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            InjectEvent::Button {
+                button: 1,
+                down: true
+            }
+        ));
+        inject::clear_sender();
+    }
+
     #[test]
     fn explicit_button_state_is_deduplicated() {
         let mut sync = ButtonSync::new();
@@ -429,6 +578,7 @@ mod tests {
 
     #[test]
     fn mask_releases_a_stuck_button_after_grace_but_never_presses() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let (tx, rx) = channel();
         inject::set_sender(tx);
 
