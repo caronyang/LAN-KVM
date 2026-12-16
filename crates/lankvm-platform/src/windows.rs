@@ -50,22 +50,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClassNameW, GetClipCursor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
-    SetWindowPos, SetWindowsHookExW, ShowCursor, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-    HC_ACTION, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
-    LWA_ALPHA, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetAncestor, GetClassNameW, GetClipCursor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW,
+    SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW,
+    ShowCursor, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT,
+    GUITHREADINFO, HC_ACTION, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    LLMHF_INJECTED, LWA_ALPHA, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::ProbeReport;
-
-const MAGIC: usize = 0x4C4B_564D; // "LKVM"
 
 static DPI_ONCE: Once = Once::new();
 static MOVE_EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -203,8 +202,7 @@ pub fn foreground_window() -> isize {
     hwnd as isize
 }
 
-pub fn foreground_class() -> String {
-    let hwnd = unsafe { GetForegroundWindow() };
+fn class_of(hwnd: HWND) -> String {
     if hwnd.is_null() {
         return String::new();
     }
@@ -214,6 +212,62 @@ pub fn foreground_class() -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buffer[..len as usize])
+}
+
+pub fn foreground_class() -> String {
+    let hwnd = unsafe { GetForegroundWindow() };
+    class_of(hwnd)
+}
+
+/// Snapshot taken immediately before injecting a mouse button event: the real
+/// cursor position, the child/root window under it, the foreground window, and
+/// the foreground thread's active/focus/capture window and GUI flags. This is
+/// logged at the actual injection point to distinguish a missed target from a
+/// click the OS accepted but the application ignored.
+pub fn click_context() -> String {
+    let mut point: POINT = unsafe { zeroed() };
+    let got_cursor = unsafe { GetCursorPos(&mut point) } != 0;
+    let child = if got_cursor {
+        unsafe { WindowFromPoint(point) }
+    } else {
+        null_mut()
+    };
+    let root = if child.is_null() {
+        null_mut()
+    } else {
+        unsafe { GetAncestor(child, GA_ROOT) }
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    let tid = if fg.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) }
+    };
+    let mut gti: GUITHREADINFO = unsafe { zeroed() };
+    gti.cbSize = size_of::<GUITHREADINFO>() as u32;
+    let have_gti = tid != 0 && unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0;
+    let (active, focus, capture, flags) = if have_gti {
+        (
+            gti.hwndActive as isize,
+            gti.hwndFocus as isize,
+            gti.hwndCapture as isize,
+            gti.flags,
+        )
+    } else {
+        (0, 0, 0, 0)
+    };
+    format!(
+        "at=({}, {}) under=0x{:x}/{} child=0x{:x}/{} fg=0x{:x}/{} active=0x{active:x} focus=0x{focus:x} capture=0x{capture:x} gui=0x{flags:x}",
+        point.x,
+        point.y,
+        root as isize,
+        class_of(root),
+        child as isize,
+        class_of(child),
+        fg as isize,
+        class_of(fg),
+    )
 }
 
 pub fn cursor_pos() -> Result<Point> {
@@ -523,7 +577,7 @@ pub fn move_relative(dx: i32, dy: i32) -> bool {
         mouseData: 0,
         dwFlags: MOUSEEVENTF_MOVE,
         time: 0,
-        dwExtraInfo: MAGIC,
+        dwExtraInfo: 0,
     })
 }
 
@@ -541,7 +595,7 @@ pub fn move_absolute(x: i32, y: i32, bounds: Rect) -> bool {
         mouseData: 0,
         dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         time: 0,
-        dwExtraInfo: MAGIC,
+        dwExtraInfo: 0,
     })
 }
 
@@ -583,7 +637,7 @@ pub fn mouse_button(button: u8, down: bool) -> bool {
         mouseData: data,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: MAGIC,
+        dwExtraInfo: 0,
     })
 }
 
@@ -598,7 +652,7 @@ pub fn wheel(delta: i32, horizontal: bool) -> bool {
             MOUSEEVENTF_WHEEL
         },
         time: 0,
-        dwExtraInfo: MAGIC,
+        dwExtraInfo: 0,
     })
 }
 
@@ -638,7 +692,7 @@ pub fn key_scancode(scan: u16, down: bool, extended: bool) -> bool {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: MAGIC,
+                dwExtraInfo: 0,
             },
         },
     };

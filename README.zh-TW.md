@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.5-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.6-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,15 +11,18 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.2.5（序號排序點擊）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.2.6（實際注入診斷）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
+> v1.2.6 加強被控端注入：滑鼠／鍵盤事件不再帶自訂 `dwExtraInfo` 標記；注入執行緒明確附加到
+> 作用中的輸入桌面並要求 `DESKTOP_JOURNALPLAYBACK`（桌面拒絕時安全退回）；每次按鍵注入在
+> 實際送出點記錄 `[inject]`：游標位置、游標下的視窗、前景／作用中／焦點／擷取視窗、GUI
+> flags、`SendInput` 結果與錯誤碼。`[click]` 也記錄相同欄位，讓「OS 已接受但應用程式沒反應」
+> 與「根本沒送到目標」可以直接分開。
 > v1.2.5 修正 1.2.4 之後仍偶發的第一次點擊失效：被控端改以主控端封包序號排序移動、按鍵、
 > 鍵盤與滾輪事件，不再盲目把 8 ms 暫留期間到達的移動全部套用到點擊前；點擊前送出的移動
 > 仍一定先套用，點擊後送出的移動則等點擊注入後才套用，不會把點擊往前推。按鍵到期前會先
-> 讀完 socket 內已到達的封包，過期的按鍵遮罩 grace 也不會再提前放開新的按鍵。兩端會逐次
-> 記錄 `[click] ... seq=`（游標位置、等待時間與前景視窗）供診斷；5 秒 `[net]` 行加入
-> `late` 與 `hold` 移動計數。
+> 讀完 socket 內已到達的封包，過期的按鍵遮罩 grace 也不會再提前放開新的按鍵。
 > v1.2.4 減少偶發第一次點擊失效：被控端把明確按鍵事件暫留 8 ms；主控端將按鍵封包連送
 > 3 份並帶序號，被控端忽略重複或過期副本；主控端送出點擊後立即補送剩下的移動。
 > v1.2.3 修正「點擊沒中目標」：點項目要點第二次才有 focus、背景視窗標題列要點 2～3 次才到
@@ -79,7 +82,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.2.5.exe
+LAN-KVM-Setup-1.2.6.exe
 ```
 
 **請以系統管理員權限執行安裝檔**（右鍵 →「以系統管理員身分執行」，或 UAC 按「是」）。
@@ -97,7 +100,7 @@ LAN-KVM-Setup-1.2.5.exe
 IT 大量部署可用無聲安裝（請在**已提權**的 PowerShell／命令提示字元執行）：
 
 ```powershell
-LAN-KVM-Setup-1.2.5.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.6.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -131,7 +134,7 @@ LAN-KVM-Setup-1.2.5.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.5.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.6.exe
 ```
 
 本機檢查：
@@ -170,6 +173,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.3](docs/release-notes-v1.2.3.md)
 - [Release notes v1.2.4](docs/release-notes-v1.2.4.md)
 - [Release notes v1.2.5](docs/release-notes-v1.2.5.md)
+- [Release notes v1.2.6](docs/release-notes-v1.2.6.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 

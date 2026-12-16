@@ -86,7 +86,20 @@ fn process_connection(stream: &mut TcpStream) {
             3 => {
                 let button = a as u8;
                 let down = b != 0;
+                let context = win::click_context();
                 let ok = win::mouse_button(button, down);
+                let err = if ok {
+                    0
+                } else {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                };
+                log(
+                    "session",
+                    format!(
+                        "[inject] winjector b={button} down={} {context} ok={ok} err={err}",
+                        u8::from(down)
+                    ),
+                );
                 if ok && (1..=5).contains(&button) {
                     let bit = 1 << (button - 1);
                     if down {

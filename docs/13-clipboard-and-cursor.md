@@ -289,6 +289,21 @@ WM_INPUT 可能仍在佇列，移動封包晚幾毫秒才送出；以及短暫�
   距上次移動時間、前景視窗代號／class），被控端另記 `[click-move]`；`[net]` 新增
   `late/hold`
 
+### 1.17 實際注入診斷與桌面存取強化（v1.2.6）
+
+1.2.5 的 LINE 重現 log 顯示 `[click]` 完整送達、座標在聊天列內、`late=0 hold=0`、
+  `inject_fail=0`，但應用程式未切換，需在真正 `SendInput` 點加觀測並排除系統層靜默忽略。
+
+1.2.6：
+
+- 注入事件 `dwExtraInfo` 改為 0，不再帶自訂 `LKVM` 標記
+- worker 的 `OpenInputDesktop` 先要求 `DESKTOP_JOURNALPLAYBACK`（失敗再退回原遮罩）；
+  注入執行緒在所有桌面都明確 `SetThreadDesktop`
+- 每次按鍵注入在 `SendInput` 前記錄 `[inject]`：實際游標位置、游標下 child/root 視窗、
+  前景視窗、前景執行緒的 active／focus／capture 視窗、GUI flags、`SendInput` 結果與錯誤碼
+- `[click]` 也帶相同 `click_context()` 欄位，利於分辨「未到達／去重」、「視窗或座標不符」、
+  「`SendInput` 被拒」與「OS 接受但應用忽略」
+
 ---
 
 ## 2. 控制端游標隱藏

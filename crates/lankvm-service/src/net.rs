@@ -673,12 +673,10 @@ fn apply_button(
         log(
             "session",
             format!(
-                "[click] seq={seq} b={button} down={} at={} waited={}ms since_move={since_move}ms fg={:#x} class={}",
+                "[click] seq={seq} b={button} down={} waited={}ms since_move={since_move}ms {}",
                 u8::from(down),
-                cursor_text(),
                 now.saturating_duration_since(arrived).as_millis(),
-                win::foreground_window(),
-                win::foreground_class(),
+                win::click_context(),
             ),
         );
         diag.last_button = Some((now, button));

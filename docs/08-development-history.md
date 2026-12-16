@@ -840,3 +840,24 @@ log 顯示 RTT 1–4 ms、`inject_fail=0`，沒有 `SendInput` 失敗；控制�
 - 新增測試：點擊前晚到移動排序、點擊後移動暫留、過期 grace 不釋放新按下
 
 詳細見 `docs/release-notes-v1.2.5.md`。
+
+---
+
+## 34. 2026-12-16：1.2.6 實際注入診斷與桌面存取強化
+
+使用者回報 1.2.5 後仍偶發第一次點擊失效，並提供 LINE 聊天列表案例。即時
+`session.log` 顯示 3 次按鍵都有到被控端（`[click]` 齊全、`late=0 hold=0`、RTT 1–4 ms、
+`inject_fail=0`），第一次點擊座標 (1337,410) 位於 LINE 聊天列矩形
+(1126,356,305,71) 內，游標已靜止 90 ms；問題不在封包、順序或座標。
+
+1.2.6：
+
+- `windows.rs`：注入事件 `dwExtraInfo` 由 `LKVM` 改為 0；新增 `click_context()` 記錄
+  游標、游標下 child/root 視窗、前景／active／focus／capture 視窗與 GUI flags
+- `worker.rs`：worker 的 `OpenInputDesktop` 先要求 `DESKTOP_JOURNALPLAYBACK`，失敗才退回
+  原遮罩；注入執行緒在所有桌面都明確 `SetThreadDesktop`
+- `worker.rs`／`winjector.rs`：每次 Button 注入記錄 `[inject] ... ok=... err=...`
+- `net.rs`：`[click]` 改用 `click_context()` 相同欄位
+- 新增 `docs/release-notes-v1.2.6.md`
+
+詳細見 `docs/release-notes-v1.2.6.md`。

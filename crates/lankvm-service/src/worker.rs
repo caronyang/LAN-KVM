@@ -19,8 +19,8 @@ use lankvm_platform::windows as win;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS,
-    DESKTOP_WRITEOBJECTS, DF_ALLOWOTHERACCOUNTHOOK,
+    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_HOOKCONTROL, DESKTOP_JOURNALPLAYBACK,
+    DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, DF_ALLOWOTHERACCOUNTHOOK,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -74,13 +74,21 @@ impl DesktopWorker {
 }
 
 fn worker_main(desktop: &str, install_hooks: bool, ready: mpsc::Sender<Result<u32, String>>) {
-    let desktop_handle = unsafe {
+    let base_access = DESKTOP_HOOKCONTROL | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS;
+    // SendInput is silently ignored when the calling thread is not on the
+    // active input desktop and lacks DESKTOP_JOURNALPLAYBACK. Ask for it when
+    // the desktop allows it, but keep the previous access mask as a fallback
+    // (the Winlogon DACL may not grant journal playback on every system).
+    let mut desktop_handle = unsafe {
         OpenInputDesktop(
             DF_ALLOWOTHERACCOUNTHOOK,
             0,
-            DESKTOP_HOOKCONTROL | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            base_access | DESKTOP_JOURNALPLAYBACK,
         )
     };
+    if desktop_handle.is_null() {
+        desktop_handle = unsafe { OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, base_access) };
+    }
     if desktop_handle.is_null() {
         let err = format!("OpenInputDesktop failed: {}", io::Error::last_os_error());
         let _ = ready.send(Err(err.clone()));
@@ -181,25 +189,20 @@ fn worker_main(desktop: &str, install_hooks: bool, ready: mpsc::Sender<Result<u3
 }
 
 fn injector_main(rx: Receiver<InjectEvent>, desktop: String, desktop_handle: isize) {
-    // The hook worker is attached to the active desktop, but a new thread
-    // otherwise starts on the process desktop (Default). On the secure
-    // Winlogon desktop that makes SendInput fail for every event, so attach
-    // the injector to the same desktop before applying input. Keep the
-    // working Default path untouched.
-    if !desktop.eq_ignore_ascii_case("Default") {
-        let attached = unsafe { SetThreadDesktop(desktop_handle as *mut c_void) } != 0;
-        let error = if attached {
-            0
-        } else {
-            io::Error::last_os_error().raw_os_error().unwrap_or(-1)
-        };
-        log(
-            "session",
-            format!("{desktop}: injector desktop attach={attached} err={error}"),
-        );
+    // New threads start on the process desktop. Attach the injector thread
+    // explicitly to the same input desktop as the worker for every desktop;
+    // SendInput from a thread that is not on the active input desktop can be
+    // silently ignored.
+    let attached = unsafe { SetThreadDesktop(desktop_handle as *mut c_void) } != 0;
+    let error = if attached {
+        0
     } else {
-        log("session", "Default: injector stays on default desktop");
-    }
+        io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    };
+    log(
+        "session",
+        format!("{desktop}: injector desktop attach={attached} err={error}"),
+    );
 
     let mut pressed: HashSet<(u16, bool)> = HashSet::new();
     let mut shift_down = false;
@@ -313,7 +316,23 @@ fn apply(
             }
         }
         InjectEvent::Button { button, down } => {
+            // Capture the real injection-time state before SendInput: the
+            // cursor position, window under the point, foreground/active/
+            // focus/capture state, and the SendInput result.
+            let context = win::click_context();
             let ok = win::mouse_button(button, down);
+            let err = if ok {
+                0
+            } else {
+                io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+            };
+            log(
+                "session",
+                format!(
+                    "[inject] b={button} down={} {context} ok={ok} err={err}",
+                    u8::from(down)
+                ),
+            );
             inject::note_result(ok);
             if ok && (1..=5).contains(&button) {
                 let bit = 1 << (button - 1);
