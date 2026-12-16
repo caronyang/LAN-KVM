@@ -274,6 +274,21 @@ WM_INPUT 可能仍在佇列，移動封包晚幾毫秒才送出；以及短暫�
 - 5 秒 `[net]` 行：主控端 `btn/pre/post`，被控端 `btnpkts/late`，可看出點擊是否有
   待送移動被 flush、或按鍵暫留期間有多少移動先到
 
+### 1.16 序號排序點擊與逐次診斷（v1.2.5）
+
+1.2.4 的 log 顯示無封包遺失（被控端按鍵封包數約為主控端的 3 倍），剩餘失效來自
+8 ms 暫留期間把點擊後的移動也套到點擊前，以及到期時 socket 內已到達的移動尚未讀取。
+
+1.2.5：
+
+- 被控端 `InputQueue` 依主控端封包 `seq` 排序 Motion／Button／Key／Wheel；Button 暫留
+  8 ms，較小 seq 的移動排在點擊前、較大 seq 的移動等點擊後才套用
+- 到期前以零逾時 `select` 先檢查 socket，讀完已到達的封包再排序套用
+- `ButtonSync::button` 按下時設定 `last_mask` bit，讓過期 grace 不會提前放開新按鍵
+- 兩端逐次記錄 `[click] seq=...`（主控端 `pre/post`，被控端游標位置、等待時間、
+  距上次移動時間、前景視窗代號／class），被控端另記 `[click-move]`；`[net]` 新增
+  `late/hold`
+
 ---
 
 ## 2. 控制端游標隱藏

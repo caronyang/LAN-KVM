@@ -629,6 +629,12 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 if after {
                     BUTTON_MOTION_AFTER.fetch_add(1, Ordering::Relaxed);
                 }
+                plog!(
+                    "[click] seq={seq} b={button} down={} pre={} post={}",
+                    u8::from(down),
+                    u8::from(before),
+                    u8::from(after)
+                );
                 let mut p = Packet::new(PacketKind::Button, seq);
                 p.a = button as i32;
                 p.b = down as i32;

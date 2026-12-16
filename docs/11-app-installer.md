@@ -244,6 +244,7 @@ Log：
 
 ```
 dist-app/
+  LAN-KVM-Setup-1.2.5.exe       2B121E067191DFBE2C3E1151457E8BDD0EBE37E7862142DFE4FB33B7B8C44A38
   LAN-KVM-Setup-1.2.4.exe       41DE1026134087E1D67107058AFCFA1ACD9844D3F1F3D0285C47D36355C630B0
   LAN-KVM-Setup-1.2.3.exe       D8945D1AA95F4C3833D701339BB2607FF80B9AABF5E0B0E2A6C41AD9554B780C
   LAN-KVM-Setup-1.2.2.exe       238B727E0A255CFB60FA17B87D3282C8BFF7D0484F9DED467660723CCEF24B6F
@@ -262,7 +263,7 @@ dist-app/
   README.txt
 ```
 
-> **`1.2.4` 是目前版本**（點擊順序與容錯；`v1.2.2` 已發佈）。
+> **`1.2.5` 是目前版本**（序號排序點擊；`v1.2.2` 已發佈）。
 > `v1.0.0` 是首個公開發佈版。建置方式與安裝/解除安裝細節見
 > [`docs/14-bilingual-and-inno.md`](14-bilingual-and-inno.md)、
 > [`docs/15-latency-and-reconnect.md`](15-latency-and-reconnect.md)。

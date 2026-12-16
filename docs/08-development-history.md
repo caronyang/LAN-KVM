@@ -815,3 +815,28 @@ log 顯示 RTT 1–4 ms、`inject_fail=0`，沒有 `SendInput` 失敗；控制�
 - 新增測試：按鍵序號去重、暫留視窗
 
 詳細見 `docs/release-notes-v1.2.4.md`。
+
+---
+
+## 33. 2026-12-16：1.2.5 序號排序點擊與逐次診斷
+
+使用者回報 1.2.4 後仍會偶發第一次點擊失效；新 log 顯示 RTT 1–4 ms、
+`inject_fail=0`，被控端收到的按鍵封包約為主控端的 3 倍（698 vs 232，無封包遺失），
+`post=0`、`late=7`。問題在被控端點擊暫留期間盲目套用移動：
+
+1. 8 ms 內所有到達的移動都在點擊前套用，包含點擊後使用者已往下一個目標移動的封包，
+   把點擊推到目標外。
+2. 到期時已到達的移動封包可能還在 socket 緩衝區，先套用了按鍵。
+3. 舊 `mask_since` 可能早於新的明確按下，讓過期 grace 提前放開新按鍵。
+
+1.2.5：
+
+- 被控端 `InputQueue` 以主控端封包 `seq` 排序 Motion／Button／Key／Wheel；Button 暫留
+  8 ms，較小 seq 的移動排在點擊前，較大 seq 的移動等點擊後才套用
+- 到期前用零逾時 `select`（`socket_has_data`）先讀完 socket 中已到達的封包
+- `ButtonSync::button` 按下時設定 `last_mask` bit，遮罩轉為放開時重新起算 grace
+- 兩端逐次記錄 `[click] seq=...`，主控端記 `pre/post`，被控端記游標位置、等待時間、
+  距上次移動時間、前景視窗代號／class 與 `[click-move]`；`[net]` 新增 `late/hold`
+- 新增測試：點擊前晚到移動排序、點擊後移動暫留、過期 grace 不釋放新按下
+
+詳細見 `docs/release-notes-v1.2.5.md`。

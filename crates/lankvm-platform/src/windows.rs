@@ -198,6 +198,11 @@ pub fn clip_cursor_rect() -> Option<Rect> {
 }
 
 /// Class name of the foreground window (diagnostics only).
+pub fn foreground_window() -> isize {
+    let hwnd = unsafe { GetForegroundWindow() };
+    hwnd as isize
+}
+
 pub fn foreground_class() -> String {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {

@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.4-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.5-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,16 +12,22 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.2.4 — click ordering and resilience.** Verified on two Windows 11 machines on a
-> wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and
-> bidirectional clipboard for text, tables, screenshots, files and folders.
+> **Status: v1.2.5 — sequence-ordered clicks.** Verified on two Windows 11 machines on a wired
+> LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and bidirectional
+> clipboard for text, tables, screenshots, files and folders.
 >
-> v1.2.4 further reduces rare first-click misses: the client now holds each explicit button
-> event for 8 ms so a Motion packet that arrives just after the click is applied first, the
-> master sends button packets three times with a sequence number (the client ignores duplicate
-> or stale copies), and the master flushes pending motion before clicks without waiting for
-> the 4 ms coalescing tick afterwards. The 5-second `[net]` lines also report click/motion
-> flush counters.
+> v1.2.5 fixes the remaining rare first-click misses after 1.2.4. The client now orders
+> motion, button, key and wheel events by the master's packet sequence number instead of
+> blindly applying every motion that arrives during the 8 ms click delay: motion sent before the
+> click still lands first, while motion sent after the click waits until the click is injected
+> and cannot shift it. Already-arrived datagrams are read before a due click is applied, and a
+> stale button-mask grace can no longer release a fresh press. Each physical click is logged on
+> both sides (`[click] ... seq=`) with the cursor position, wait time and foreground window for
+> diagnosis; the 5-second `[net]` lines report `late` and `hold` motion counters.
+> v1.2.4 reduced rare first-click misses: the client holds each explicit button event for 8 ms,
+> the master sends button packets three times with a sequence number (the client ignores
+> duplicate or stale copies), and the master flushes pending motion before clicks without
+> waiting for the 4 ms coalescing tick afterwards.
 > v1.2.3 fixes clicks that missed their target (an item needed a second click to focus, a
 > background window's title bar needed two or three clicks to come forward): the click packet
 > could overtake the last motion packet, so it was injected at the previous cursor position.
@@ -89,7 +95,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.2.4.exe
+LAN-KVM-Setup-1.2.5.exe
 ```
 
 **Run the installer as administrator** (right-click → *Run as administrator*, or accept the
@@ -107,7 +113,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment — run from an **elevated** PowerShell or Command Prompt:
 
 ```powershell
-LAN-KVM-Setup-1.2.4.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.5.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -142,7 +148,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.4.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.5.exe
 ```
 
 Local checks:
@@ -180,6 +186,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.2](docs/release-notes-v1.2.2.md)
 - [Release notes v1.2.3](docs/release-notes-v1.2.3.md)
 - [Release notes v1.2.4](docs/release-notes-v1.2.4.md)
+- [Release notes v1.2.5](docs/release-notes-v1.2.5.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
