@@ -241,6 +241,22 @@ Bundle 清理：
   只刪超過一小時的殘留。
 - 串流固定 1 MiB chunk，記憶體不隨檔案大小累積。
 
+### 1.14 點擊與移動的順序（v1.2.3）
+
+UDP 沒有重傳，但點擊失效不是封包遺失：主控端 `sender_loop` 把 raw motion 每 4 ms 合併
+送出，Button 事件卻立刻送；最後一個 WM_INPUT 還排在主執行緒佇列時，Button 就先到了被控端，
+於是點擊被注入在**上一個游標位置**。1.2.2 的按鍵遮罩又在 Motion 之前按下，讓問題更明顯。
+
+1.2.3：
+
+- 主控端 `flush_pending_motion`：Button／Wheel 前先送待送移動，`sleep(6 ms)` 讓主執行緒
+  處理排隊中的 WM_INPUT，再送一次移動，最後才送 Button／Wheel
+- 被控端 Motion 先 `submit(Motion)`，再呼叫 `ButtonSync::release_from_mask`
+- 遮罩只做「放開」：`held` 的按鍵在遮罩為 0 且持續 250 ms grace 後送 Button up；
+  不再由遮罩送 Button down
+- 明確 Button 事件由 `ButtonSync::button` 去重；跨邊界前已按住的鍵在 Switch 後以明確
+  Button down 重送
+
 ---
 
 ## 2. 控制端游標隱藏

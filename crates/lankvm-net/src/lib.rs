@@ -11,8 +11,10 @@ pub const PACKET_LEN: usize = 28;
 /// Older clients do not set it and the master falls back to its parked cursor.
 pub const FLAG_RELEASE_POSITION: u16 = 1 << 8;
 /// Motion and Ping packets: `c` carries the master's pressed mouse-button mask
-/// (bit 0 left, 1 right, 2 middle, 3 X1, 4 X2). Lets the client resynchronise a
-/// button whose down/up packet was lost, instead of staying stuck in a drag.
+/// (bit 0 left, 1 right, 2 middle, 3 X1, 4 X2). The client uses it only to
+/// release a button whose up packet was lost (after a short grace). Presses are
+/// never inferred from a mask: an explicit Button packet follows the flushed
+/// motion, so a click lands at the current cursor position.
 pub const FLAG_BUTTON_STATE: u16 = 1 << 9;
 /// Button mask bits used by `FLAG_BUTTON_STATE`.
 pub const BUTTON_MASK_ALL: u32 = 0b1_1111;

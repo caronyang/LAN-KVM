@@ -181,11 +181,6 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                 if !controlled {
                     continue;
                 }
-                // Repair a button whose down/up packet was lost. Without this
-                // a single click can turn into an endless drag.
-                if packet.flags & FLAG_BUTTON_STATE != 0 {
-                    buttons.observe(packet.c as u32, Instant::now(), RELEASE_GRACE);
-                }
                 // Hand back only when the real cursor is at the entry edge and
                 // is being pushed further outward. The old code summed every
                 // delta since the switch; injected motion is accelerated and
@@ -231,13 +226,22 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                     dx: packet.a,
                     dy: packet.b,
                 });
+                // Reconcile after the motion is queued: a lost button-up is
+                // released only after the pointer has reached its new spot,
+                // and the mask never presses buttons.
+                if packet.flags & FLAG_BUTTON_STATE != 0 {
+                    buttons.release_from_mask(packet.c as u32, Instant::now(), RELEASE_GRACE);
+                }
             }
             PacketKind::Button => {
                 if controlled {
                     let button = packet.a as u8;
                     let down = packet.b != 0;
-                    buttons.button(button, down);
-                    submit(InjectEvent::Button { button, down });
+                    // Duplicate presses/releases (e.g. from a repeated packet)
+                    // are skipped; the injected state already matches.
+                    if buttons.button(button, down) {
+                        submit(InjectEvent::Button { button, down });
+                    }
                 }
             }
             PacketKind::Key => {
@@ -268,8 +272,8 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
             }
             PacketKind::Ping => {
                 if controlled && packet.flags & FLAG_BUTTON_STATE != 0 {
-                    // Also repairs a stuck button while the pointer is still.
-                    buttons.observe(packet.c as u32, Instant::now(), RELEASE_GRACE);
+                    // Also releases a stuck button while the pointer is still.
+                    buttons.release_from_mask(packet.c as u32, Instant::now(), RELEASE_GRACE);
                 }
                 let mut pong = Packet::new(PacketKind::Pong, seq);
                 seq = seq.wrapping_add(1);
@@ -320,22 +324,23 @@ impl ButtonSync {
         }
     }
 
-    /// Presses are immediate (a lost down would otherwise drop input);
-    /// releases wait for `grace` so a real drag is not cut off.
-    fn observe(&mut self, mask: u32, now: Instant, grace: Duration) {
+    /// Releases buttons whose up packet was lost. The mask must stay "up" for
+    /// `grace` before a held button is released, so a real drag is never cut
+    /// off. This never presses a button: presses come from explicit Button
+    /// packets, which the master sends only after flushing motion to the click
+    /// position.
+    fn release_from_mask(&mut self, mask: u32, now: Instant, grace: Duration) {
         let mask = mask & BUTTON_MASK_ALL;
         if mask != self.last_mask {
             self.last_mask = mask;
             self.mask_since = now;
         }
+        if now.duration_since(self.mask_since) < grace {
+            return;
+        }
         for button in 1..=5u8 {
             let bit = 1 << (button - 1);
-            let want = mask & bit != 0;
-            let have = self.held & bit != 0;
-            if want && !have {
-                submit(InjectEvent::Button { button, down: true });
-                self.held |= bit;
-            } else if !want && have && now.duration_since(self.mask_since) >= grace {
+            if self.held & bit != 0 && mask & bit == 0 {
                 submit(InjectEvent::Button {
                     button,
                     down: false,
@@ -345,17 +350,23 @@ impl ButtonSync {
         }
     }
 
-    /// Explicit button event from the master: applied as-is.
-    fn button(&mut self, button: u8, down: bool) {
+    /// Explicit button event from the master. Returns false when the injected
+    /// state already matches, so a repeated packet is not injected twice.
+    fn button(&mut self, button: u8, down: bool) -> bool {
         if !(1..=5).contains(&button) {
-            return;
+            return false;
         }
         let bit = 1 << (button - 1);
+        let have = self.held & bit != 0;
+        if down == have {
+            return false;
+        }
         if down {
             self.held |= bit;
         } else {
             self.held &= !bit;
         }
+        true
     }
 
     fn reset(&mut self) {
@@ -406,52 +417,53 @@ mod tests {
     use std::sync::mpsc::channel;
 
     #[test]
-    fn button_sync_presses_immediately_and_releases_after_grace() {
+    fn explicit_button_state_is_deduplicated() {
+        let mut sync = ButtonSync::new();
+        assert!(!sync.button(1, false));
+        assert!(sync.button(1, true));
+        assert!(!sync.button(1, true));
+        assert!(sync.button(1, false));
+        assert!(!sync.button(1, false));
+        assert!(!sync.button(9, true));
+    }
+
+    #[test]
+    fn mask_releases_a_stuck_button_after_grace_but_never_presses() {
         let (tx, rx) = channel();
         inject::set_sender(tx);
 
         let mut sync = ButtonSync::new();
         let start = Instant::now();
-        sync.observe(0b001, start, RELEASE_GRACE);
+        // The mask alone never presses a button.
+        sync.release_from_mask(0b001, start, RELEASE_GRACE);
+        assert_eq!(sync.held, 0);
+
+        // An explicit click presses immediately.
+        assert!(sync.button(1, true));
         assert_eq!(sync.held, 0b001);
 
         // A real drag keeps the bit set: nothing is released, ever.
-        sync.observe(0b001, start + Duration::from_secs(5), RELEASE_GRACE);
+        sync.release_from_mask(0b001, start + Duration::from_secs(5), RELEASE_GRACE);
         assert_eq!(sync.held, 0b001);
 
-        // The up arrives: the mask has been 0 for less than the grace.
-        sync.observe(0, start + Duration::from_secs(6), RELEASE_GRACE);
+        // The mask says up: less than the grace has passed.
+        sync.release_from_mask(0, start + Duration::from_secs(6), RELEASE_GRACE);
         assert_eq!(sync.held, 0b001);
 
-        // Still 0 after the grace: released.
-        sync.observe(0, start + Duration::from_secs(7), RELEASE_GRACE);
+        // Still up after the grace: released once.
+        sync.release_from_mask(0, start + Duration::from_secs(7), RELEASE_GRACE);
         assert_eq!(sync.held, 0);
 
-        // A lost down is replayed on the next mask.
-        sync.observe(0b010, start + Duration::from_secs(8), RELEASE_GRACE);
-        assert_eq!(sync.held, 0b010);
+        // A late explicit up is not duplicated.
+        assert!(!sync.button(1, false));
 
         let events: Vec<InjectEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 1);
         assert!(matches!(
             events[0],
             InjectEvent::Button {
                 button: 1,
-                down: true
-            }
-        ));
-        assert!(matches!(
-            events[1],
-            InjectEvent::Button {
-                button: 1,
                 down: false
-            }
-        ));
-        assert!(matches!(
-            events[2],
-            InjectEvent::Button {
-                button: 2,
-                down: true
             }
         ));
         inject::clear_sender();

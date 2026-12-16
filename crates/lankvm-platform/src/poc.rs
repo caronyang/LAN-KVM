@@ -137,7 +137,7 @@ fn note_button(button: u8, down: bool) {
 
 /// Physical button state at the moment control starts. The hook did not see
 /// a button that was already held before the edge was crossed.
-fn seed_buttons() {
+fn seed_buttons() -> u32 {
     let mut mask = 0u32;
     for (vk, bit) in [
         (VK_LBUTTON, BTN_LEFT),
@@ -151,6 +151,7 @@ fn seed_buttons() {
         }
     }
     BUTTON_MASK.store(mask, Ordering::Relaxed);
+    mask
 }
 
 /// Bit 0: Shift is down. Bit 1: the master actually reported the state.
@@ -549,6 +550,34 @@ pub fn run_client(port: u16, seconds: u64, release_px: i32) -> Result<()> {
     Ok(())
 }
 
+/// Sends any accumulated raw motion now, regardless of the 4 ms coalescing
+/// cadence. Used before button/wheel events so they land at the new pointer
+/// position instead of the previous one.
+fn flush_pending_motion(socket: &UdpSocket, seq: &mut u32, last_motion: &mut Instant) {
+    let dx = PENDING_DX.swap(0, Ordering::SeqCst);
+    let dy = PENDING_DY.swap(0, Ordering::SeqCst);
+    MOTION_DIRTY.store(false, Ordering::SeqCst);
+    // A raw event may have landed between the swap and the store above.
+    if PENDING_DX.load(Ordering::SeqCst) != 0 || PENDING_DY.load(Ordering::SeqCst) != 0 {
+        MOTION_DIRTY.store(true, Ordering::SeqCst);
+    }
+    if dx != 0 || dy != 0 {
+        let mut packet = Packet::new(PacketKind::Motion, *seq);
+        *seq = (*seq).wrapping_add(1);
+        packet.a = dx.clamp(-2000, 2000);
+        packet.b = dy.clamp(-2000, 2000);
+        // Piggyback the held-button mask so a lost up is still released.
+        packet.flags = FLAG_BUTTON_STATE;
+        packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
+        if let Err(err) = socket.send(&packet.encode()) {
+            eprintln!("[net] send failed: {err}");
+        } else {
+            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    *last_motion = Instant::now();
+}
+
 fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
     let mut seq = 0u32;
     let mut last_motion = Instant::now() - MOTION_INTERVAL;
@@ -560,30 +589,7 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
             && MOTION_DIRTY.load(Ordering::SeqCst)
             && last_motion.elapsed() >= MOTION_INTERVAL
         {
-            let dx = PENDING_DX.swap(0, Ordering::SeqCst);
-            let dy = PENDING_DY.swap(0, Ordering::SeqCst);
-            MOTION_DIRTY.store(false, Ordering::SeqCst);
-            // A raw event may have landed between the swap and the store above.
-            if PENDING_DX.load(Ordering::SeqCst) != 0 || PENDING_DY.load(Ordering::SeqCst) != 0 {
-                MOTION_DIRTY.store(true, Ordering::SeqCst);
-            }
-            if dx != 0 || dy != 0 {
-                let mut packet = Packet::new(PacketKind::Motion, seq);
-                seq = seq.wrapping_add(1);
-                packet.a = dx.clamp(-2000, 2000);
-                packet.b = dy.clamp(-2000, 2000);
-                // Piggyback the held-button mask: if an up packet was lost,
-                // the client releases the button on the next motion instead of
-                // dragging everything it touches.
-                packet.flags = FLAG_BUTTON_STATE;
-                packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
-                if let Err(err) = socket.send(&packet.encode()) {
-                    eprintln!("[net] send failed: {err}");
-                } else {
-                    TX_PACKETS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            last_motion = Instant::now();
+            flush_pending_motion(&socket, &mut seq, &mut last_motion);
         }
 
         let event = match rx.recv_timeout(Duration::from_millis(2)) {
@@ -600,6 +606,14 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 p
             }
             Event::Button { button, down } => {
+                // The last raw motion before a click can still be queued behind
+                // the button hook on the main thread. Flush now, give the main
+                // thread a moment, then flush again; otherwise the click is
+                // injected at the previous cursor position and misses its
+                // target.
+                flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                thread::sleep(Duration::from_millis(6));
+                flush_pending_motion(&socket, &mut seq, &mut last_motion);
                 let mut p = Packet::new(PacketKind::Button, seq);
                 p.a = button as i32;
                 p.b = down as i32;
@@ -619,6 +633,9 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 p
             }
             Event::Wheel { delta, horizontal } => {
+                flush_pending_motion(&socket, &mut seq, &mut last_motion);
+                thread::sleep(Duration::from_millis(6));
+                flush_pending_motion(&socket, &mut seq, &mut last_motion);
                 let mut p = Packet::new(PacketKind::Wheel, seq);
                 p.a = delta;
                 p.b = horizontal as i32;
@@ -1221,7 +1238,7 @@ fn do_switch(cursor: Point, bounds: Rect) {
         mods |= MOD_SHIFT;
     }
     MODS_DOWN.store(mods, Ordering::SeqCst);
-    seed_buttons();
+    let seeded_buttons = seed_buttons();
     LAST_SEEN_MS.store(now_ms(), Ordering::SeqCst);
     // Start from a clean accumulator: the click that crossed the edge should
     // not be replayed as remote motion.
@@ -1229,6 +1246,13 @@ fn do_switch(cursor: Point, bounds: Rect) {
     PENDING_DY.store(0, Ordering::SeqCst);
     MOTION_DIRTY.store(false, Ordering::SeqCst);
     send_event(Event::Switch { ratio, entry_edge });
+    // The client no longer infers presses from the mask, so replay any button
+    // that was already held when the edge was crossed as explicit events.
+    for button in 1..=5u8 {
+        if seeded_buttons & (1 << (button - 1)) != 0 {
+            send_event(Event::Button { button, down: true });
+        }
+    }
 
     plog!(
         "[master] remote control ON ({:?} edge, entry ratio {}, cursor hider {})",

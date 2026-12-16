@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.2-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.3-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,12 +11,16 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.2.2（被控端滑鼠按鍵更可靠）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
+> **狀態：v1.2.3（點擊落在目前游標位置）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
 > 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
 >
-> v1.2.2 修正「單擊變拖拉」與 UDP 封包遺失後按鍵卡住：移動與 ping 封包會帶上主控端的按鍵
-> 遮罩；被控端按下立即生效，但只有在遮罩持續為「放開」250 ms 後才釋放，所以正常拖拉不會
-> 被瞬間打斷。控制結束、桌面切換與程式退出時也會釋放殘留按鍵。
+> v1.2.3 修正「點擊沒中目標」：點項目要點第二次才有 focus、背景視窗標題列要點 2～3 次才到
+> 前景。原因是按鍵封包可能追上並超過最後一個移動封包，被控端便在舊的游標位置按下。
+> 主控端現在會先送出待送的移動再送按鍵／滾輪；被控端先套用移動再處理按鍵狀態，按鍵遮罩
+> 只負責在 250 ms grace 後放開卡住的按鍵，不再用它來按下。
+> v1.2.2 修正「單擊變拖拉」與 UDP 封包遺失後按鍵卡住：移動與 ping 封包帶上主控端的按鍵
+> 遮罩；被控端只有在遮罩持續為「放開」250 ms 後才釋放，所以正常拖拉不會被瞬間打斷。
+> 控制結束、桌面切換與程式退出時也會釋放殘留按鍵。
 > v1.2.1 修正 1.2.0 的 regression：一般 Ctrl+C 複製目錄完全沒反應，因為舊的整包 tree
 > 建置器在改寫時被移除了。現在一般目錄複製恢復 1.1.15 行為（128 MB／5,000 個項目）。
 > v1.2.0 讓一般 Ctrl+C／Ctrl+V 完全維持 1.1.15 行為（128 MB／200 個檔案、目錄 5,000 個
@@ -67,7 +71,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.2.2.exe
+LAN-KVM-Setup-1.2.3.exe
 ```
 
 **請以系統管理員權限執行安裝檔**（右鍵 →「以系統管理員身分執行」，或 UAC 按「是」）。
@@ -85,7 +89,7 @@ LAN-KVM-Setup-1.2.2.exe
 IT 大量部署可用無聲安裝（請在**已提權**的 PowerShell／命令提示字元執行）：
 
 ```powershell
-LAN-KVM-Setup-1.2.2.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.3.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -119,7 +123,7 @@ LAN-KVM-Setup-1.2.2.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.2.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.3.exe
 ```
 
 本機檢查：
@@ -155,6 +159,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.0](docs/release-notes-v1.2.0.md)
 - [Release notes v1.2.1](docs/release-notes-v1.2.1.md)
 - [Release notes v1.2.2](docs/release-notes-v1.2.2.md)
+- [Release notes v1.2.3](docs/release-notes-v1.2.3.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 

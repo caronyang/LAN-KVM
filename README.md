@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.2-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.3-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,14 +12,20 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.2.2 — reliable mouse buttons on the controlled machine.** Verified on two
+> **Status: v1.2.3 — clicks land at the current pointer position.** Verified on two
 > Windows 11 machines on a wired LAN: edge switching, sign-in-screen control, Num Lock, boot
 > auto-start, and bidirectional clipboard for text, tables, screenshots, files and folders.
 >
+> v1.2.3 fixes clicks that missed their target (an item needed a second click to focus, a
+> background window's title bar needed two or three clicks to come forward): the click packet
+> could overtake the last motion packet, so it was injected at the previous cursor position.
+> The master now flushes pending motion before every button/wheel event; the client applies
+> motion before touching button state, and the button mask only releases stuck buttons (after
+> a 250 ms grace) instead of pressing them.
 > v1.2.2 fixes clicks turning into drags and a stuck button after a lost UDP packet. Motion
-> and ping packets now carry the master's pressed-button mask; the client presses immediately
-> but only releases after the mask has stayed "up" for 250 ms, so a real drag is never cut
-> off. Held buttons are also released on control end, desktop switch and exit.
+> and ping packets carry the master's pressed-button mask; the client releases only after the
+> mask has stayed "up" for 250 ms, so a real drag is never cut off. Held buttons are also
+> released on control end, desktop switch and exit.
 > v1.2.1 fixes a 1.2.0 regression: copying a normal-sized folder with Ctrl+C did nothing
 > because the legacy whole-tree frame builder had been removed. Normal folder copy works
 > again exactly as in 1.1.15 (128 MB / 5,000 entries).
@@ -77,7 +83,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.2.2.exe
+LAN-KVM-Setup-1.2.3.exe
 ```
 
 **Run the installer as administrator** (right-click → *Run as administrator*, or accept the
@@ -95,7 +101,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment — run from an **elevated** PowerShell or Command Prompt:
 
 ```powershell
-LAN-KVM-Setup-1.2.2.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.3.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -130,7 +136,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.2.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.3.exe
 ```
 
 Local checks:
@@ -166,6 +172,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.0](docs/release-notes-v1.2.0.md)
 - [Release notes v1.2.1](docs/release-notes-v1.2.1.md)
 - [Release notes v1.2.2](docs/release-notes-v1.2.2.md)
+- [Release notes v1.2.3](docs/release-notes-v1.2.3.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 
