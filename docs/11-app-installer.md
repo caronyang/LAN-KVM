@@ -244,6 +244,7 @@ Log：
 
 ```
 dist-app/
+  LAN-KVM-Setup-1.2.7.exe       8CF80BD146291F98FCAC1A1A2585504DC9D4FC6E197D380C8F5CB907C80A565A
   LAN-KVM-Setup-1.2.6.exe       AEE5EC9C7C4A474B2EF46C78E2857075D6B453712F5A3116570148EED0453D21
   LAN-KVM-Setup-1.2.5.exe       2B121E067191DFBE2C3E1151457E8BDD0EBE37E7862142DFE4FB33B7B8C44A38
   LAN-KVM-Setup-1.2.4.exe       41DE1026134087E1D67107058AFCFA1ACD9844D3F1F3D0285C47D36355C630B0
@@ -264,7 +265,7 @@ dist-app/
   README.txt
 ```
 
-> **`1.2.6` 是目前版本**（實際注入診斷與桌面存取強化；`v1.2.2` 已發佈）。
+> **`1.2.7` 是目前版本**（直接 FIFO 注入＋絕對座標點擊，移除 1.2.3–1.2.6 的矯枉過正延遲層；`v1.2.2` 已發佈）。
 > `v1.0.0` 是首個公開發佈版。建置方式與安裝/解除安裝細節見
 > [`docs/14-bilingual-and-inno.md`](14-bilingual-and-inno.md)、
 > [`docs/15-latency-and-reconnect.md`](15-latency-and-reconnect.md)。

@@ -66,12 +66,22 @@ pub fn send(event: &InjectEvent) -> bool {
     }
 }
 
-fn encode(event: &InjectEvent) -> [u8; 16] {
-    let mut frame = [0u8; 16];
-    let (kind, a, b, c) = match *event {
-        InjectEvent::Switch { ratio, entry_edge } => (1u8, ratio as i32, entry_edge, 0),
-        InjectEvent::Motion { dx, dy } => (2u8, dx, dy, 0),
-        InjectEvent::Button { button, down } => (3u8, button as i32, down as i32, 0),
+pub const FRAME_LEN: usize = 24;
+
+fn encode(event: &InjectEvent) -> [u8; FRAME_LEN] {
+    let mut frame = [0u8; FRAME_LEN];
+    let (kind, a, b, c, d, e) = match *event {
+        InjectEvent::Switch { ratio, entry_edge } => (1u8, ratio as i32, entry_edge, 0, 0, 0),
+        InjectEvent::Motion { dx, dy } => (2u8, dx, dy, 0, 0, 0),
+        InjectEvent::MoveAbsolute { x, y } => (7u8, x, y, 0, 0, 0),
+        InjectEvent::Button { button, down, pos } => (
+            3u8,
+            button as i32,
+            down as i32,
+            pos.is_some() as i32,
+            pos.map(|p| p.0).unwrap_or(0),
+            pos.map(|p| p.1).unwrap_or(0),
+        ),
         InjectEvent::Key {
             scan,
             down,
@@ -83,22 +93,32 @@ fn encode(event: &InjectEvent) -> [u8; 16] {
             scan as i32,
             down as i32,
             (extended as i32) | ((shift as i32) << 8) | ((shift_known as i32) << 9),
+            0,
+            0,
         ),
-        InjectEvent::Wheel { delta, horizontal } => (5u8, delta, horizontal as i32, 0),
-        InjectEvent::Release => (6u8, 0, 0, 0),
+        InjectEvent::Wheel { delta, horizontal } => (5u8, delta, horizontal as i32, 0, 0, 0),
+        InjectEvent::Release => (6u8, 0, 0, 0, 0, 0),
     };
     frame[0] = kind;
-    frame[4..8].copy_from_slice(&a.to_le_bytes());
-    frame[8..12].copy_from_slice(&b.to_le_bytes());
-    frame[12..16].copy_from_slice(&c.to_le_bytes());
+    for (index, value) in [a, b, c, d, e].into_iter().enumerate() {
+        let offset = 4 + index * 4;
+        frame[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
     frame
 }
 
-pub fn decode(frame: &[u8; 16]) -> (u8, i32, i32, i32) {
-    let a = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-    let b = i32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let c = i32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    (frame[0], a, b, c)
+pub fn decode(frame: &[u8; FRAME_LEN]) -> (u8, [i32; 5]) {
+    let mut values = [0i32; 5];
+    for (index, slot) in values.iter_mut().enumerate() {
+        let offset = 4 + index * 4;
+        *slot = i32::from_le_bytes([
+            frame[offset],
+            frame[offset + 1],
+            frame[offset + 2],
+            frame[offset + 3],
+        ]);
+    }
+    (frame[0], values)
 }
 
 pub const PORT: u16 = 45_874;

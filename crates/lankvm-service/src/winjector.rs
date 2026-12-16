@@ -48,7 +48,7 @@ pub fn run(port: u16, parent_pid: u32) -> Result<()> {
 
 fn process_connection(stream: &mut TcpStream) {
     let mut pressed: HashSet<(u16, bool)> = HashSet::new();
-    let mut frame = [0u8; 16];
+    let mut frame = [0u8; remote_inject::FRAME_LEN];
     let mut failures = 0u32;
     let mut shift_down = false;
     // Buttons injected as down, so they can be released when control ends.
@@ -64,7 +64,8 @@ fn process_connection(stream: &mut TcpStream) {
             }
         }
 
-        let (kind, a, b, c) = remote_inject::decode(&frame);
+        let (kind, values) = remote_inject::decode(&frame);
+        let [a, b, c, d, e] = values;
         let ok = match kind {
             1 => {
                 // Switch: warp to the entry edge on this desktop.
@@ -86,6 +87,9 @@ fn process_connection(stream: &mut TcpStream) {
             3 => {
                 let button = a as u8;
                 let down = b != 0;
+                if c != 0 {
+                    let _ = win::move_absolute_exact(d, e);
+                }
                 let context = win::click_context();
                 let ok = win::mouse_button(button, down);
                 let err = if ok {
@@ -154,6 +158,7 @@ fn process_connection(stream: &mut TcpStream) {
                 shift_down = false;
                 true
             }
+            7 => win::move_absolute_exact(a, b),
             _ => true,
         };
 

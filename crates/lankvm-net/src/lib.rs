@@ -18,6 +18,14 @@ pub const FLAG_RELEASE_POSITION: u16 = 1 << 8;
 pub const FLAG_BUTTON_STATE: u16 = 1 << 9;
 /// Button mask bits used by `FLAG_BUTTON_STATE`.
 pub const BUTTON_MASK_ALL: u32 = 0b1_1111;
+/// Button packet: `c`/`d` carry the master's tracked absolute cursor
+/// position (x, y) on the client desktop. The client snaps the cursor to that
+/// exact point immediately before injecting the button, so a lost or delayed
+/// motion packet can never make the click land elsewhere.
+pub const FLAG_BUTTON_POS: u16 = 1 << 10;
+/// MotionAbs packet: the held-button mask is packed into flags bits 2..=6.
+pub const FLAG_MASK_INLINE: u16 = 1 << 11;
+pub const BUTTON_MASK_INLINE_SHIFT: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -31,6 +39,13 @@ pub enum PacketKind {
     Release = 7,
     Ping = 8,
     Pong = 9,
+    /// Client -> master: virtual desktop bounds (`a`=left, `b`=top, `c`=width,
+    /// `d`=height). Its presence also tells the master the peer supports
+    /// absolute cursor positioning.
+    Screen = 10,
+    /// Master -> client: absolute cursor target (`a`=x, `b`=y) plus the raw
+    /// relative delta of this burst (`c`=dx, `d`=dy, used for edge push-back).
+    MotionAbs = 11,
 }
 
 impl PacketKind {
@@ -45,6 +60,8 @@ impl PacketKind {
             7 => Self::Release,
             8 => Self::Ping,
             9 => Self::Pong,
+            10 => Self::Screen,
+            11 => Self::MotionAbs,
             _ => return None,
         })
     }
@@ -52,13 +69,16 @@ impl PacketKind {
 
 /// Fixed-size packet. Field meanings depend on `kind`:
 ///
-/// - Switch: `a` = entry Y, `b` = target width, `c` = target height
-/// - Motion: `a` = dx, `b` = dy
-/// - Button: `a` = button id, `b` = down(1)/up(0)
+/// - Switch: `a` = entry Y ratio, `b` = entry edge (1 left, 2 right)
+/// - Motion: `a` = dx, `b` = dy (legacy relative mode)
+/// - MotionAbs: `a` = absolute x, `b` = absolute y, `c` = raw dx, `d` = raw dy
+/// - Button: `a` = button id, `b` = down(1)/up(0); with `FLAG_BUTTON_POS`
+///   `c` = absolute x, `d` = absolute y
 /// - Key: `a` = scan code, `b` = down(1)/up(0), `c` = flags
 /// - Wheel: `a` = delta, `b` = horizontal(1)/vertical(0)
 /// - Release: `a` = reason
 /// - Ping/Pong: `a` = timestamp low 32 bits
+/// - Screen: `a` = left, `b` = top, `c` = width, `d` = height
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet {
     pub kind: PacketKind,

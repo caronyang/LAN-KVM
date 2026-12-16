@@ -861,3 +861,43 @@ log 顯示 RTT 1–4 ms、`inject_fail=0`，沒有 `SendInput` 失敗；控制�
 - 新增 `docs/release-notes-v1.2.6.md`
 
 詳細見 `docs/release-notes-v1.2.6.md`。
+
+---
+
+## 35. 2026-12-16：1.2.7 移除矯枉過正延遲層、直接 FIFO 注入與絕對座標點擊
+
+使用者詢問目前仍偶發第一次點擊失效、拖拉被打斷，是否為之前「莫名拖拉」的修正矯枉過正。
+1.2.2 確實以「按鍵遮罩只負責放開＋250 ms grace」修好單擊變拖拉，這個保護保留；但
+1.2.3–1.2.6 層層加上主控端每次按鍵 `sleep 4 ms`＋flush、被控端 8 ms 點擊暫留（連點擊後
+移動一起卡住）、依序號重排、按鍵連送 3 份，讓點擊路徑變慢、狀態變多。1.2.6 log 已顯示
+按鍵都到、座標／前景／active／focus／capture 正確、`SendInput ok=true err=0`，仍發生
+主控端／被控端狀態不同步與延遲感知；成熟開源 KVM（Deskflow、Lan Mouse）則是直接以
+低階 hook 擷取並 FIFO 注入，不堆這些計時補償。
+
+1.2.7：
+
+- 主控端 `mouse_hook` 按鍵／滾輪改 `PostMessageW` 到 raw input 視窗
+  （`WM_LANKVM_BUTTON`／`WM_LANKVM_WHEEL`），與先前 `WM_INPUT` 共用同執行緒 FIFO
+  訊息佇列；`handle_raw_input` 立即送 `Event::Motion`。sender 只合併佇列中連續 Motion，
+  移除 4 ms sleep、`PENDING_DX/DY`、`MOTION_DIRTY`、`flush_pending_motion`。
+- `lankvm-net` 新增 `PacketKind::Screen`（`a..d`=left/top/width/height）與
+  `PacketKind::MotionAbs`（`a,b`=絕對 x,y，`c,d`=raw dx,dy）、`FLAG_BUTTON_POS`、
+  `FLAG_MASK_INLINE`（MotionAbs flags bits 2..6 內嵌按鍵遮罩）。
+- 主控端 `receiver_loop` 記錄 client bounds；sender 以絕對像素追蹤 `vx,vy`（clamp 在
+  被控端 bounds），MotionAbs 帶絕對座標，Button 帶 `FLAG_BUTTON_POS` 與當下 `vx,vy`；
+  進入控制時記錄 `pointer mode=absolute`（沒有 Screen 時退回 relative）。
+- 被控端 `net.rs` 移除 `InputQueue`、`CLICK_SETTLE`、`socket_has_data` 與 `ClickDiag`
+  的 8 ms 排程，收到即提交；Switch／Hello／Ping 回 `Screen`；MotionAbs 立即
+  `MoveAbsolute`；Button 帶座標送到 injector；`[click]` 記 `target=(x,y)`／`rel`，
+  `[net]` 改 `abs=<次數>`。
+- `inject.rs` 新增 `InjectEvent::MoveAbsolute`、`InjectEvent::Button{pos}`；`remote_inject`
+  影格改 24 bytes；`worker.rs` injector 合併連續 MoveAbsolute（只留最新位置），Button
+  有 pos 時先 `move_absolute_exact`；`winjector.rs` 同步支援。
+- `windows.rs` 新增 `move_absolute_exact`：絕對 `SendInput` 移動後以 `GetCursorPos`
+  驗證，必要時 `SetCursorPos` 修正 1 px 正規化誤差。
+- 保留 250 ms release-only 遮罩 grace、控制結束／桌面切換／Shutdown 釋放按鍵。
+- 版本號 1.2.7、installer `LAN-KVM-Setup-1.2.7.exe`（3,166,986 bytes，
+  SHA256 `8CF80BD146291F98FCAC1A1A2585504DC9D4FC6E197D380C8F5CB907C80A565A`）。
+- 新增 `docs/release-notes-v1.2.7.md`，更新 README、dist README、docs 11、13。
+
+詳細見 `docs/release-notes-v1.2.7.md`。

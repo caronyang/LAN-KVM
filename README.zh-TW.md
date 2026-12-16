@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.6-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.7-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -11,27 +11,24 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 把游標推過螢幕邊界，另一台就接手——包含 **Windows 登入畫面與 UAC**。
 雙向剪貼簿（文字／圖片／檔案）與跨機檔案傳輸，控制期間原電腦的游標會消失。
 
-> **狀態：v1.2.6（實際注入診斷）。** 已在兩台 Windows 11 實機（有線區域網路）驗收：
-> 邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿（文字／表格／截圖／檔案／目錄）。
+> **狀態：v1.2.7（更簡單的直接注入路徑＋絕對座標追蹤）。** 已在兩台 Windows 11 實機
+> （有線區域網路）驗收：邊界切換、登入畫面操作、Num Lock、開機自動啟動、雙向剪貼簿
+> （文字／表格／截圖／檔案／目錄）。
 >
-> v1.2.6 加強被控端注入：滑鼠／鍵盤事件不再帶自訂 `dwExtraInfo` 標記；注入執行緒明確附加到
-> 作用中的輸入桌面並要求 `DESKTOP_JOURNALPLAYBACK`（桌面拒絕時安全退回）；每次按鍵注入在
-> 實際送出點記錄 `[inject]`：游標位置、游標下的視窗、前景／作用中／焦點／擷取視窗、GUI
-> flags、`SendInput` 結果與錯誤碼。`[click]` 也記錄相同欄位，讓「OS 已接受但應用程式沒反應」
-> 與「根本沒送到目標」可以直接分開。
-> v1.2.5 修正 1.2.4 之後仍偶發的第一次點擊失效：被控端改以主控端封包序號排序移動、按鍵、
-> 鍵盤與滾輪事件，不再盲目把 8 ms 暫留期間到達的移動全部套用到點擊前；點擊前送出的移動
-> 仍一定先套用，點擊後送出的移動則等點擊注入後才套用，不會把點擊往前推。按鍵到期前會先
-> 讀完 socket 內已到達的封包，過期的按鍵遮罩 grace 也不會再提前放開新的按鍵。
-> v1.2.4 減少偶發第一次點擊失效：被控端把明確按鍵事件暫留 8 ms；主控端將按鍵封包連送
-> 3 份並帶序號，被控端忽略重複或過期副本；主控端送出點擊後立即補送剩下的移動。
-> v1.2.3 修正「點擊沒中目標」：點項目要點第二次才有 focus、背景視窗標題列要點 2～3 次才到
-> 前景。原因是按鍵封包可能追上並超過最後一個移動封包，被控端便在舊的游標位置按下。
-> 主控端現在會先送出待送的移動再送按鍵／滾輪；被控端先套用移動再處理按鍵狀態，按鍵遮罩
-> 只負責在 250 ms grace 後放開卡住的按鍵，不再用它來按下。
-> v1.2.2 修正「單擊變拖拉」與 UDP 封包遺失後按鍵卡住：移動與 ping 封包帶上主控端的按鍵
-> 遮罩；被控端只有在遮罩持續為「放開」250 ms 後才釋放，所以正常拖拉不會被瞬間打斷。
-> 控制結束、桌面切換與程式退出時也會釋放殘留按鍵。
+> v1.2.7 移除了 1.2.2 之後層層加上去的矯枉過正計時機制。1.2.2 用「遮罩只負責放開＋250 ms
+> grace」修正了莫名「單擊變拖拉」，這個保護保留。後續版本又加了主控端每次點擊 sleep 4 ms、
+> 被控端 8 ms 點擊暫留（連點擊後的移動也一起卡住）、依封包序號重排、連送 3 份與更多診斷，
+> 讓點擊路徑變慢、狀態變多。v1.2.7 改採成熟開源軟體 KVM 的直接模型：主控端把滑鼠按鍵
+> 投遞到與 raw motion 相同的 FIFO 訊息佇列、事件照原順序立即送出，不再有額外 sleep；主控端
+> 以絕對像素追蹤被控端游標，移動封包直接攜帶絕對座標（不受 Windows 滑鼠加速影響），按鍵
+> 封包也帶精確目標位置，被控端在注入前先校正到該位置，因此移動封包延遲或遺失都不會讓點擊
+> 偏掉。被控端仍只在遮罩維持「放開」250 ms 後才放開卡住的按鍵，控制結束、桌面切換與退出
+> 時一定會放開所有按鍵。兩台都安裝 1.2.7 才走絕對座標路徑；新舊混用會自動退回相對移動，
+> 仍可運作。
+> v1.2.6 加入實際注入點診斷；v1.2.5 依序號排序被控端輸入；v1.2.4 短暫暫留按鍵並連送按鍵
+> 封包；v1.2.3 在按鍵前先送出待送移動；v1.2.2 修正單擊變拖拉與 UDP 遺失後按鍵卡住：移動與
+> ping 封包帶主控端按鍵遮罩，被控端只在遮罩持續「放開」250 ms 後才釋放，正常拖拉不會被
+> 瞬間打斷；控制結束、桌面切換與程式退出時也會釋放殘留按鍵。
 > v1.2.1 修正 1.2.0 的 regression：一般 Ctrl+C 複製目錄完全沒反應，因為舊的整包 tree
 > 建置器在改寫時被移除了。現在一般目錄複製恢復 1.1.15 行為（128 MB／5,000 個項目）。
 > v1.2.0 讓一般 Ctrl+C／Ctrl+V 完全維持 1.1.15 行為（128 MB／200 個檔案、目錄 5,000 個
@@ -82,7 +79,7 @@ Windows 軟體式 KVM：在同一個區域網路的 2–3 台電腦之間共用�
 從 **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)** 下載最新安裝檔：
 
 ```
-LAN-KVM-Setup-1.2.6.exe
+LAN-KVM-Setup-1.2.7.exe
 ```
 
 **請以系統管理員權限執行安裝檔**（右鍵 →「以系統管理員身分執行」，或 UAC 按「是」）。
@@ -100,7 +97,7 @@ LAN-KVM-Setup-1.2.6.exe
 IT 大量部署可用無聲安裝（請在**已提權**的 PowerShell／命令提示字元執行）：
 
 ```powershell
-LAN-KVM-Setup-1.2.6.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.7.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## 卡住時（緊急取回）
@@ -134,7 +131,7 @@ LAN-KVM-Setup-1.2.6.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.6.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.7.exe
 ```
 
 本機檢查：
@@ -174,6 +171,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.4](docs/release-notes-v1.2.4.md)
 - [Release notes v1.2.5](docs/release-notes-v1.2.5.md)
 - [Release notes v1.2.6](docs/release-notes-v1.2.6.md)
+- [Release notes v1.2.7](docs/release-notes-v1.2.7.md)
 - [紀錄輪替與打包](docs/16-log-retention.md)
 - [防毒／EDR 與程式簽章策略](docs/04-av-and-signing.md)
 

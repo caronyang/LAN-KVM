@@ -9,9 +9,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::net::{SocketAddr, UdpSocket};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +18,10 @@ use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lankvm_core::{Edge, Point, Rect};
 use lankvm_input::{at_edge, EdgeDetector};
-use lankvm_net::{Packet, PacketKind, FLAG_BUTTON_STATE, FLAG_RELEASE_POSITION};
+use lankvm_net::{
+    Packet, PacketKind, BUTTON_MASK_INLINE_SHIFT, FLAG_BUTTON_POS, FLAG_BUTTON_STATE,
+    FLAG_MASK_INLINE, FLAG_RELEASE_POSITION,
+};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,12 +36,12 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
 };
 
 use crate::windows as win;
@@ -48,6 +49,12 @@ use crate::windows as win;
 pub const DEFAULT_PORT: u16 = 45_871;
 const WM_LANKVM_RELEASE: u32 = WM_APP + 1;
 const WM_LANKVM_STOP: u32 = WM_APP + 2;
+/// Posted to the raw-input window by the low-level mouse hook. The raw input
+/// handler runs on the same thread's FIFO message queue, so all WM_INPUT
+/// messages queued before a physical click are converted to Motion events
+/// before this Button event is queued.
+const WM_LANKVM_BUTTON: u32 = WM_APP + 3;
+const WM_LANKVM_WHEEL: u32 = WM_APP + 4;
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
@@ -89,20 +96,19 @@ static BLOCKED_PUSH_PX: AtomicI64 = AtomicI64::new(0);
 static BLOCKED_PUSH_MS: AtomicU64 = AtomicU64::new(0);
 static BLOCKED_WARN_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Unconsumed relative mouse motion. The sender coalesces it into one packet
-/// every few milliseconds instead of sending one packet per raw input event.
-static PENDING_DX: AtomicI32 = AtomicI32::new(0);
-static PENDING_DY: AtomicI32 = AtomicI32::new(0);
-static MOTION_DIRTY: AtomicBool = AtomicBool::new(false);
+/// The raw-input message-only window, used as the FIFO ordering point between
+/// raw motion messages and click events posted by the low-level hook.
+static RAW_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Client virtual-desktop bounds reported by the Screen packet. When present,
+/// the master tracks an absolute pointer position and sends MotionAbs/Button
+/// coordinates so pointer acceleration and packet loss cannot move a click.
+static CLIENT_BOUNDS: Mutex<Option<Rect>> = Mutex::new(None);
 
 /// Diagnostics for the 5-second `[net]` line.
 static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
-/// Button diagnostics: packets sent, and how many clicks needed a motion
-/// flush before/after the settle wait.
+/// Button diagnostics: packets sent.
 static BUTTONS_SENT: AtomicU64 = AtomicU64::new(0);
-static BUTTON_MOTION_BEFORE: AtomicU64 = AtomicU64::new(0);
-static BUTTON_MOTION_AFTER: AtomicU64 = AtomicU64::new(0);
 static RTT_MAX_WINDOW: AtomicU64 = AtomicU64::new(0);
 static LAST_RTT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_RTT_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -167,9 +173,6 @@ const FLAG_SHIFT_VALID: u16 = 0x2;
 /// Silence longer than this releases control. Wi-Fi scans/roams can easily
 /// stall 1-4 s, so the old 3 s threshold caused spurious releases.
 const PEER_TIMEOUT_MS: u64 = 10_000;
-/// Coalescing interval: at most 250 mouse packets per second.
-const MOTION_INTERVAL: Duration = Duration::from_millis(4);
-
 /// Ask the running session in this process to stop gracefully.
 ///
 /// Safe to call from another thread. The master unclips/shows the cursor on
@@ -190,6 +193,10 @@ enum Event {
     Switch {
         ratio: u16,
         entry_edge: i32,
+    },
+    Motion {
+        dx: i32,
+        dy: i32,
     },
     Button {
         button: u8,
@@ -221,9 +228,9 @@ pub fn run_master(
     win::enable_dpi_awareness();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     LAST_SEEN_MS.store(0, Ordering::SeqCst);
-    PENDING_DX.store(0, Ordering::SeqCst);
-    PENDING_DY.store(0, Ordering::SeqCst);
-    MOTION_DIRTY.store(false, Ordering::SeqCst);
+    if let Ok(mut bounds) = CLIENT_BOUNDS.lock() {
+        *bounds = None;
+    }
 
     let socket =
         UdpSocket::bind(("0.0.0.0", 0)).with_context(|| "failed to bind master UDP socket")?;
@@ -538,7 +545,7 @@ pub fn run_client(port: u16, seconds: u64, release_px: i32) -> Result<()> {
                 pong.a = packet.a;
                 let _ = socket.send_to(&pong.encode(), addr);
             }
-            PacketKind::Pong => {}
+            PacketKind::Pong | PacketKind::Screen | PacketKind::MotionAbs => {}
         }
     }
 
@@ -555,90 +562,167 @@ pub fn run_client(port: u16, seconds: u64, release_px: i32) -> Result<()> {
     Ok(())
 }
 
-/// Sends any accumulated raw motion now, regardless of the 4 ms coalescing
-/// cadence. Used before button/wheel events so they land at the new pointer
-/// position instead of the previous one.
-fn flush_pending_motion(socket: &UdpSocket, seq: &mut u32, last_motion: &mut Instant) -> bool {
-    let dx = PENDING_DX.swap(0, Ordering::SeqCst);
-    let dy = PENDING_DY.swap(0, Ordering::SeqCst);
-    MOTION_DIRTY.store(false, Ordering::SeqCst);
-    // A raw event may have landed between the swap and the store above.
-    if PENDING_DX.load(Ordering::SeqCst) != 0 || PENDING_DY.load(Ordering::SeqCst) != 0 {
-        MOTION_DIRTY.store(true, Ordering::SeqCst);
+struct SenderState {
+    seq: u32,
+    abs_mode: bool,
+    bounds: Rect,
+    vx: i32,
+    vy: i32,
+}
+
+impl SenderState {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            abs_mode: false,
+            bounds: Rect::default(),
+            vx: 0,
+            vy: 0,
+        }
     }
-    if dx == 0 && dy == 0 {
-        return false;
+
+    fn sync_bounds(&mut self) {
+        if let Ok(guard) = CLIENT_BOUNDS.lock() {
+            if let Some(bounds) = *guard {
+                if bounds != self.bounds {
+                    self.bounds = bounds;
+                    self.vx = self.vx.clamp(bounds.left, bounds.right.saturating_sub(1));
+                    self.vy = self.vy.clamp(bounds.top, bounds.bottom.saturating_sub(1));
+                }
+            }
+        }
     }
-    let mut packet = Packet::new(PacketKind::Motion, *seq);
-    *seq = (*seq).wrapping_add(1);
-    packet.a = dx.clamp(-2000, 2000);
-    packet.b = dy.clamp(-2000, 2000);
-    // Piggyback the held-button mask so a lost up is still released.
-    packet.flags = FLAG_BUTTON_STATE;
-    packet.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
-    if let Err(err) = socket.send(&packet.encode()) {
-        eprintln!("[net] send failed: {err}");
-    } else {
-        TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn send_packet(socket: &UdpSocket, packet: &Packet, copies: usize) {
+    let encoded = packet.encode();
+    for _ in 0..copies {
+        if let Err(err) = socket.send(&encoded) {
+            eprintln!("[net] send failed: {err}");
+        } else {
+            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    *last_motion = Instant::now();
-    true
 }
 
 fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
-    let mut seq = 0u32;
-    let mut last_motion = Instant::now() - MOTION_INTERVAL;
+    let mut state = SenderState::new();
+    let mut pending: Option<Event> = None;
     while !stop.load(Ordering::SeqCst) {
-        // Coalesce raw mouse motion into at most one packet per MOTION_INTERVAL.
-        // This keeps the wire rate bounded even with a 1000 Hz mouse and stops
-        // the send queue from growing during a network stall.
-        if REMOTE.load(Ordering::SeqCst)
-            && MOTION_DIRTY.load(Ordering::SeqCst)
-            && last_motion.elapsed() >= MOTION_INTERVAL
-        {
-            let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
-        }
-
-        let event = match rx.recv_timeout(Duration::from_millis(2)) {
-            Ok(event) => event,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        let event = match pending.take() {
+            Some(event) => event,
+            None => match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) => event,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            },
         };
-        let is_button = matches!(&event, Event::Button { .. });
-        let mut packet = match event {
-            Event::Hello => Packet::new(PacketKind::Hello, seq),
+        match event {
+            Event::Hello => {
+                let p = Packet::new(PacketKind::Hello, state.seq);
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
+            }
             Event::Switch { ratio, entry_edge } => {
-                let mut p = Packet::new(PacketKind::Switch, seq);
+                let mut p = Packet::new(PacketKind::Switch, state.seq);
                 p.a = ratio as i32;
                 p.b = entry_edge;
-                p
+                let bounds = CLIENT_BOUNDS.lock().ok().and_then(|guard| *guard);
+                if let Some(bounds) = bounds {
+                    state.abs_mode = true;
+                    state.bounds = bounds;
+                    let ratio_f = ratio as f32 / 65_535.0;
+                    state.vy =
+                        bounds.top + (ratio_f * (bounds.height().max(2) - 1) as f32).round() as i32;
+                    state.vx = if entry_edge == 2 {
+                        bounds.right - 1
+                    } else {
+                        bounds.left
+                    };
+                    plog!(
+                        "[master] pointer mode=absolute bounds={bounds:?} entry=({}, {})",
+                        state.vx,
+                        state.vy
+                    );
+                } else {
+                    state.abs_mode = false;
+                    plog!("[master] pointer mode=relative (no client Screen bounds)");
+                }
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
+            }
+            Event::Motion { mut dx, mut dy } => {
+                // Coalesce only Motion events that are already queued behind
+                // this one. The channel is FIFO, so the merged motion is still
+                // strictly before any Button/Key/Wheel that follows it.
+                loop {
+                    match rx.try_recv() {
+                        Ok(Event::Motion {
+                            dx: next_dx,
+                            dy: next_dy,
+                        }) => {
+                            dx = dx.saturating_add(next_dx);
+                            dy = dy.saturating_add(next_dy);
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                    }
+                }
+                let dx = dx.clamp(-2000, 2000);
+                let dy = dy.clamp(-2000, 2000);
+                let mut p = Packet::new(PacketKind::Motion, state.seq);
+                if state.abs_mode {
+                    state.sync_bounds();
+                    state.vx = state
+                        .vx
+                        .saturating_add(dx)
+                        .clamp(state.bounds.left, state.bounds.right.saturating_sub(1));
+                    state.vy = state
+                        .vy
+                        .saturating_add(dy)
+                        .clamp(state.bounds.top, state.bounds.bottom.saturating_sub(1));
+                    p.kind = PacketKind::MotionAbs;
+                    p.a = state.vx;
+                    p.b = state.vy;
+                    p.c = dx;
+                    p.d = dy;
+                    let mask = BUTTON_MASK.load(Ordering::Relaxed) & 0x1f;
+                    p.flags = FLAG_MASK_INLINE | ((mask as u16) << BUTTON_MASK_INLINE_SHIFT);
+                } else {
+                    p.a = dx;
+                    p.b = dy;
+                    p.flags = FLAG_BUTTON_STATE;
+                    p.c = BUTTON_MASK.load(Ordering::Relaxed) as i32;
+                }
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
             }
             Event::Button { button, down } => {
-                // The last raw motion before a click can still be queued behind
-                // the button hook on the main thread. Flush now, give the main
-                // thread a moment, then flush again; otherwise the click is
-                // injected at the previous cursor position and misses its
-                // target.
-                let before = flush_pending_motion(&socket, &mut seq, &mut last_motion);
-                thread::sleep(Duration::from_millis(4));
-                let after = flush_pending_motion(&socket, &mut seq, &mut last_motion);
                 BUTTONS_SENT.fetch_add(1, Ordering::Relaxed);
-                if before {
-                    BUTTON_MOTION_BEFORE.fetch_add(1, Ordering::Relaxed);
-                }
-                if after {
-                    BUTTON_MOTION_AFTER.fetch_add(1, Ordering::Relaxed);
-                }
-                plog!(
-                    "[click] seq={seq} b={button} down={} pre={} post={}",
-                    u8::from(down),
-                    u8::from(before),
-                    u8::from(after)
-                );
-                let mut p = Packet::new(PacketKind::Button, seq);
+                let mut p = Packet::new(PacketKind::Button, state.seq);
                 p.a = button as i32;
                 p.b = down as i32;
-                p
+                if state.abs_mode {
+                    p.c = state.vx;
+                    p.d = state.vy;
+                    p.flags = FLAG_BUTTON_POS;
+                }
+                plog!(
+                    "[click] seq={} b={button} down={} mode={} pos=({}, {})",
+                    state.seq,
+                    u8::from(down),
+                    if state.abs_mode { "abs" } else { "rel" },
+                    if state.abs_mode { state.vx } else { -1 },
+                    if state.abs_mode { state.vy } else { -1 }
+                );
+                state.seq = state.seq.wrapping_add(1);
+                // Tiny and idempotent (same sequence number): send a few
+                // copies so one lost datagram cannot lose a click.
+                send_packet(&socket, &p, 3);
             }
             Event::Key {
                 scan,
@@ -646,41 +730,27 @@ fn sender_loop(socket: UdpSocket, rx: Receiver<Event>, stop: Arc<AtomicBool>) {
                 extended,
                 shift,
             } => {
-                let mut p = Packet::new(PacketKind::Key, seq);
+                let mut p = Packet::new(PacketKind::Key, state.seq);
                 p.a = scan as i32;
                 p.b = down as i32;
                 p.c = extended as i32;
                 p.flags = FLAG_SHIFT_VALID | if shift { FLAG_SHIFT_DOWN } else { 0 };
-                p
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
             }
             Event::Wheel { delta, horizontal } => {
-                let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
-                thread::sleep(Duration::from_millis(4));
-                let _ = flush_pending_motion(&socket, &mut seq, &mut last_motion);
-                let mut p = Packet::new(PacketKind::Wheel, seq);
+                let mut p = Packet::new(PacketKind::Wheel, state.seq);
                 p.a = delta;
                 p.b = horizontal as i32;
-                p
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
             }
             Event::Release { reason } => {
-                let mut p = Packet::new(PacketKind::Release, seq);
+                let mut p = Packet::new(PacketKind::Release, state.seq);
                 p.a = reason_code(reason);
-                p
-            }
-        };
-        packet.seq = seq;
-        seq = seq.wrapping_add(1);
-        let encoded = packet.encode();
-        // Button packets are tiny and idempotent (same sequence number), so
-        // send a few copies: losing one click to a brief network hiccup is
-        // much worse than a few extra 28-byte datagrams. The client ignores
-        // duplicate or stale button sequences.
-        let copies = if is_button { 3 } else { 1 };
-        for _ in 0..copies {
-            if let Err(err) = socket.send(&encoded) {
-                eprintln!("[net] send failed: {err}");
-            } else {
-                TX_PACKETS.fetch_add(1, Ordering::Relaxed);
+                state.abs_mode = false;
+                state.seq = state.seq.wrapping_add(1);
+                send_packet(&socket, &p, 1);
             }
         }
     }
@@ -751,6 +821,26 @@ fn receiver_loop(socket: UdpSocket, stop: Arc<AtomicBool>) {
                     }
                     PacketKind::Hello => {
                         println!("[net] client hello");
+                    }
+                    PacketKind::Screen => {
+                        let left = packet.a;
+                        let top = packet.b;
+                        let width = packet.c;
+                        let height = packet.d;
+                        if width > 1 && height > 1 {
+                            let rect = Rect {
+                                left,
+                                top,
+                                right: left.saturating_add(width),
+                                bottom: top.saturating_add(height),
+                            };
+                            if let Ok(mut slot) = CLIENT_BOUNDS.lock() {
+                                if *slot != Some(rect) {
+                                    *slot = Some(rect);
+                                    plog!("[master] client screen bounds {rect:?}");
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -852,8 +942,6 @@ fn heartbeat_loop(socket: UdpSocket, stop: Arc<AtomicBool>) {
             let tx = TX_PACKETS.swap(0, Ordering::Relaxed);
             let rx = RX_PACKETS.swap(0, Ordering::Relaxed);
             let buttons = BUTTONS_SENT.swap(0, Ordering::Relaxed);
-            let pre = BUTTON_MOTION_BEFORE.swap(0, Ordering::Relaxed);
-            let post = BUTTON_MOTION_AFTER.swap(0, Ordering::Relaxed);
             let max_rtt = RTT_MAX_WINDOW.swap(0, Ordering::Relaxed);
             let last_rtt = LAST_RTT_MS.load(Ordering::Relaxed);
             let last = LAST_SEEN_MS.load(Ordering::Relaxed);
@@ -866,7 +954,7 @@ fn heartbeat_loop(socket: UdpSocket, stop: Arc<AtomicBool>) {
                 plog!("[master] remote motion {motion}/s");
             }
             plog!(
-                "[net] tx={tx} rx={rx} rtt={last_rtt}ms rtt_max={max_rtt}ms motion={motion}/s raw={raw}/s silent={age}ms remote={} btn={buttons} pre={pre} post={post}",
+                "[net] tx={tx} rx={rx} rtt={last_rtt}ms rtt_max={max_rtt}ms motion={motion}/s raw={raw}/s silent={age}ms remote={} btn={buttons}",
                 REMOTE.load(Ordering::SeqCst)
             );
         }
@@ -950,19 +1038,19 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_LBUTTONDOWN | WM_LBUTTONUP => {
                     let down = message == WM_LBUTTONDOWN;
                     note_button(1, down);
-                    send_event(Event::Button { button: 1, down });
+                    post_button(1, down);
                     return 1;
                 }
                 WM_RBUTTONDOWN | WM_RBUTTONUP => {
                     let down = message == WM_RBUTTONDOWN;
                     note_button(2, down);
-                    send_event(Event::Button { button: 2, down });
+                    post_button(2, down);
                     return 1;
                 }
                 WM_MBUTTONDOWN | WM_MBUTTONUP => {
                     let down = message == WM_MBUTTONDOWN;
                     note_button(3, down);
-                    send_event(Event::Button { button: 3, down });
+                    post_button(3, down);
                     return 1;
                 }
                 WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -970,23 +1058,12 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     let button = if xbutton == 2 { 5 } else { 4 };
                     let down = message == WM_XBUTTONDOWN;
                     note_button(button, down);
-                    send_event(Event::Button { button, down });
+                    post_button(button, down);
                     return 1;
                 }
-                WM_MOUSEWHEEL => {
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                     let delta = ((event.mouseData >> 16) as u16) as i16 as i32;
-                    send_event(Event::Wheel {
-                        delta,
-                        horizontal: false,
-                    });
-                    return 1;
-                }
-                WM_MOUSEHWHEEL => {
-                    let delta = ((event.mouseData >> 16) as u16) as i16 as i32;
-                    send_event(Event::Wheel {
-                        delta,
-                        horizontal: true,
-                    });
+                    post_wheel(delta, message == WM_MOUSEHWHEEL);
                     return 1;
                 }
                 WM_MOUSEMOVE => {}
@@ -1000,6 +1077,39 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 unsafe fn hotkey_modifiers_down() -> bool {
     MODS_DOWN.load(Ordering::SeqCst) & (MOD_CTRL | MOD_ALT | MOD_SHIFT)
         == (MOD_CTRL | MOD_ALT | MOD_SHIFT)
+}
+
+fn post_button(button: u8, down: bool) {
+    let hwnd = RAW_WINDOW.load(Ordering::SeqCst);
+    if hwnd == 0
+        || unsafe {
+            PostMessageW(
+                hwnd as HWND,
+                WM_LANKVM_BUTTON,
+                button as usize,
+                down as isize,
+            )
+        } == 0
+    {
+        // Fallback if the raw window is gone: never drop a physical click.
+        send_event(Event::Button { button, down });
+    }
+}
+
+fn post_wheel(delta: i32, horizontal: bool) {
+    let hwnd = RAW_WINDOW.load(Ordering::SeqCst);
+    if hwnd == 0
+        || unsafe {
+            PostMessageW(
+                hwnd as HWND,
+                WM_LANKVM_WHEEL,
+                delta as isize as usize,
+                horizontal as isize,
+            )
+        } == 0
+    {
+        send_event(Event::Wheel { delta, horizontal });
+    }
 }
 
 fn create_raw_window() -> Result<HWND> {
@@ -1042,6 +1152,7 @@ fn create_raw_window() -> Result<HWND> {
             io::Error::last_os_error()
         ));
     }
+    RAW_WINDOW.store(hwnd as isize, Ordering::SeqCst);
     Ok(hwnd)
 }
 
@@ -1070,6 +1181,20 @@ unsafe extern "system" fn raw_window_proc(
 ) -> LRESULT {
     if message == WM_INPUT {
         handle_raw_input(lparam);
+        return 0;
+    }
+    if message == WM_LANKVM_BUTTON {
+        send_event(Event::Button {
+            button: wparam as u8,
+            down: lparam != 0,
+        });
+        return 0;
+    }
+    if message == WM_LANKVM_WHEEL {
+        send_event(Event::Wheel {
+            delta: wparam as i32,
+            horizontal: lparam != 0,
+        });
         return 0;
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
@@ -1109,10 +1234,13 @@ fn handle_raw_input(lparam: LPARAM) {
 
     if REMOTE.load(Ordering::SeqCst) {
         REMOTE_MOTION.fetch_add(1, Ordering::Relaxed);
-        // Accumulate; the sender coalesces this into one packet per few ms.
-        PENDING_DX.fetch_add(dx.clamp(-500, 500), Ordering::Relaxed);
-        PENDING_DY.fetch_add(dy.clamp(-500, 500), Ordering::Relaxed);
-        MOTION_DIRTY.store(true, Ordering::Relaxed);
+        // Queue the raw delta in strict message-queue order. The sender
+        // coalesces consecutive queued Motion events without delaying the
+        // ordering relative to Buttons/Keys/Wheels.
+        send_event(Event::Motion {
+            dx: dx.clamp(-500, 500),
+            dy: dy.clamp(-500, 500),
+        });
         return;
     }
 
@@ -1272,11 +1400,6 @@ fn do_switch(cursor: Point, bounds: Rect) {
     MODS_DOWN.store(mods, Ordering::SeqCst);
     let seeded_buttons = seed_buttons();
     LAST_SEEN_MS.store(now_ms(), Ordering::SeqCst);
-    // Start from a clean accumulator: the click that crossed the edge should
-    // not be replayed as remote motion.
-    PENDING_DX.store(0, Ordering::SeqCst);
-    PENDING_DY.store(0, Ordering::SeqCst);
-    MOTION_DIRTY.store(false, Ordering::SeqCst);
     send_event(Event::Switch { ratio, entry_edge });
     // The client no longer infers presses from the mask, so replay any button
     // that was already held when the edge was crossed as explicit events.
@@ -1312,9 +1435,6 @@ fn do_release(reason: &'static str) {
     win::release_clip();
     MODS_DOWN.store(0, Ordering::SeqCst);
     BUTTON_MASK.store(0, Ordering::SeqCst);
-    PENDING_DX.store(0, Ordering::SeqCst);
-    PENDING_DY.store(0, Ordering::SeqCst);
-    MOTION_DIRTY.store(false, Ordering::SeqCst);
 
     // A detector that has fired stays fired until reset; without this the
     // second edge crossing (and every one after it) would be ignored.

@@ -714,6 +714,26 @@ pub fn warp_cursor(x: i32, y: i32) -> bool {
     unsafe { SetCursorPos(x, y) != 0 }
 }
 
+/// Move the pointer to an absolute virtual-screen pixel using an absolute
+/// `SendInput` move (so pointer acceleration cannot change the result), then
+/// correct any 1-pixel normalization rounding with `SetCursorPos`.
+pub fn move_absolute_exact(x: i32, y: i32) -> bool {
+    let Ok(bounds) = virtual_bounds() else {
+        return false;
+    };
+    let moved = move_absolute(x, y, bounds);
+    if cursor_pos().ok() == Some(Point::new(x, y)) {
+        return moved;
+    }
+    // Absolute SendInput uses 0..65535 normalized coordinates; at some
+    // resolutions/sizes the inverse rounding can be one pixel off. Correct it
+    // so click packets and the visible pointer agree exactly.
+    if warp_cursor(x, y) {
+        return cursor_pos().ok() == Some(Point::new(x, y));
+    }
+    false
+}
+
 pub fn set_cursor_visible(visible: bool) {
     unsafe {
         for _ in 0..32 {

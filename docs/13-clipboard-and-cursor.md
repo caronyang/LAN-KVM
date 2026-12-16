@@ -304,6 +304,34 @@ WM_INPUT 可能仍在佇列，移動封包晚幾毫秒才送出；以及短暫�
 - `[click]` 也帶相同 `click_context()` 欄位，利於分辨「未到達／去重」、「視窗或座標不符」、
   「`SendInput` 被拒」與「OS 接受但應用忽略」
 
+### 1.18 直接 FIFO 注入與絕對座標點擊（v1.2.7）
+
+1.2.2 用「按鍵遮罩只負責放開＋250 ms grace」修好莫名「單擊變拖拉」與遺失 up 卡住，這個
+保護保留。但 1.2.3–1.2.6 為了追剩餘的偶發第一次點擊失效，層層加上主控端每次點擊
+`sleep 4 ms`＋flush、被控端 8 ms 點擊暫留（連點擊後的移動一起卡住）、依序號重排、
+按鍵連送 3 份與更多狀態，變成矯枉過正：點擊路徑變慢（每次點擊多 12 ms 以上），
+狀態與例外變多，實際 log 卻顯示按鍵都送到、座標／前景／capture 正確、`SendInput` 成功。
+
+1.2.7 改回成熟開源軟體 KVM（如 Deskflow、Lan Mouse）的直接模型：
+
+- **主控端擷取順序**：低階滑鼠 hook 不再直接送 Button，而是 `PostMessage` 到 raw input
+  視窗（`WM_LANKVM_BUTTON`／`WM_LANKVM_WHEEL`），與先前的 `WM_INPUT` 共用同一 FIFO
+  訊息佇列；raw motion 一收到就送 `Event::Motion`。sender 只合併佇列中連續的 Motion，
+  不再 sleep 或猜測等待，按鍵／滾輪一定排在前面所有移動之後。
+- **絕對座標追蹤**：被控端回報虛擬桌面 bounds（`PacketKind::Screen`）；主控端以 bounded
+  絕對像素追蹤被控端游標，送 `PacketKind::MotionAbs`（絕對 x,y＋該次 raw dx,dy 供邊界
+  推回），不再依賴被控端的 Windows 滑鼠加速，也不會因封包延遲／遺失造成拖曳起點或
+  點擊偏離。按鍵封包帶 `FLAG_BUTTON_POS` 與當下的精確 x,y；被控端注入前用絕對
+  `SendInput`（必要時 `SetCursorPos` 修正 1 px 正規化誤差）校正到該位置。
+- **被控端直接注入**：移除 `InputQueue`、`CLICK_SETTLE`、`socket_has_data` 與序號重排；
+  MotionAbs／Button 一收到即送 injector。按鍵重複副本只由 `accept_button_seq` 去重；
+  拖曳期間的按鍵遮罩內嵌在 MotionAbs flags，維持 250 ms grace 只放開、不補按。
+- **相容退回**：舊被控端不送 `Screen` 時主控端維持 1.2.6 的相對移動／無座標按鍵；舊主控端
+  只送相對移動時新被控端仍可運作。兩台都 1.2.7 才走絕對座標路徑。
+- **診斷**：主控端 `[master] pointer mode=absolute/relative`、`[master] client screen
+  bounds`、`[click] seq=... mode=abs/rel pos=(x,y)`；被控端 `[click] ... target=(x,y)|rel`、
+  `[inject] ... snap=ok/fail`（有校正時）；`[net] ... abs=<次數>`。
+
 ---
 
 ## 2. 控制端游標隱藏

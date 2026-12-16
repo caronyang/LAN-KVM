@@ -1,7 +1,7 @@
 # LAN-KVM
 
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
-![Version](https://img.shields.io/badge/version-1.2.6-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.2.7-2ea44f?style=flat-square)
 ![UI](https://img.shields.io/badge/UI-English%20%2F%20%E7%B9%81%E9%AB%94%E4%B8%AD%E6%96%87-E67E22?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)
 
@@ -12,36 +12,30 @@ Move the pointer past the screen edge, and the other machine takes over — incl
 Windows sign-in screen and UAC prompts. Clipboard (text / image / files) is shared in both
 directions, and the controlling machine's cursor disappears while the peer is in control.
 
-> **Status: v1.2.6 — verified injection diagnostics.** Verified on two Windows 11 machines on a
-> wired LAN: edge switching, sign-in-screen control, Num Lock, boot auto-start, and
-> bidirectional clipboard for text, tables, screenshots, files and folders.
+> **Status: v1.2.7 — simpler direct input path with absolute pointer tracking.** Verified on
+> two Windows 11 machines on a wired LAN: edge switching, sign-in-screen control, Num Lock,
+> boot auto-start, and bidirectional clipboard for text, tables, screenshots, files and folders.
 >
-> v1.2.6 hardens client injection: injected mouse/keyboard events no longer carry a custom
-> `dwExtraInfo` tag, the injector thread is explicitly attached to the active input desktop and
-> requests `DESKTOP_JOURNALPLAYBACK` (falling back safely if the desktop refuses it), and each
-> button injection logs the actual injection-time state as `[inject]` — cursor position, window
-> under the cursor, foreground/active/focus/capture windows, GUI flags, `SendInput` result and
-> error code. The `[click]` lines record the same context, so a click that the OS accepted but
-> the application ignored can be separated from one that never reached the target.
-> v1.2.5 fixes the remaining rare first-click misses after 1.2.4 by ordering client motion,
-> button, key and wheel events by the master's packet sequence number: motion sent before the
-> click still lands first, while motion sent after the click waits until the click is injected
-> and cannot shift it; already-arrived datagrams are read before a due click, and a stale
-> button-mask grace can no longer release a fresh press.
-> v1.2.4 reduced rare first-click misses: the client holds each explicit button event for 8 ms,
-> the master sends button packets three times with a sequence number (the client ignores
-> duplicate or stale copies), and the master flushes pending motion before clicks without
-> waiting for the 4 ms coalescing tick afterwards.
-> v1.2.3 fixes clicks that missed their target (an item needed a second click to focus, a
-> background window's title bar needed two or three clicks to come forward): the click packet
-> could overtake the last motion packet, so it was injected at the previous cursor position.
-> The master now flushes pending motion before every button/wheel event; the client applies
-> motion before touching button state, and the button mask only releases stuck buttons (after
-> a 250 ms grace) instead of pressing them.
-> v1.2.2 fixes clicks turning into drags and a stuck button after a lost UDP packet. Motion
-> and ping packets carry the master's pressed-button mask; the client releases only after the
-> mask has stayed "up" for 250 ms, so a real drag is never cut off. Held buttons are also
-> released on control end, desktop switch and exit.
+> v1.2.7 removes the over-correcting timing layers added after 1.2.2. That round fixed
+> unexplained clicks turning into drags with a release-only button mask and a 250 ms grace;
+> that protection stays. Later versions added a 4 ms master sleep per click, an 8 ms client
+> click settle that also held post-click motion, client-side sequence reordering and extra
+> retransmission, which made the click path slower and more stateful. v1.2.7 follows the
+> direct model of mature open-source software KVMs: mouse buttons are posted into the same
+> FIFO message queue as raw motion, events are sent in that exact order with no artificial
+> sleep, and the master tracks the client cursor in absolute pixels. Motion packets carry
+> absolute coordinates (bypassing Windows pointer acceleration); button packets carry the
+> exact target position and the client snaps there before injecting, so a delayed or lost
+> motion packet cannot shift a click. Clients release stuck buttons only after the 250 ms
+> mask-up grace and release all held buttons/keys on control end, desktop switch and exit.
+> Both machines should run 1.2.7 for the absolute path; mixed versions fall back to relative
+> motion and still work.
+> v1.2.6 added injection-time diagnostics; v1.2.5 ordered client input by sequence; v1.2.4
+> held explicit buttons briefly and retransmitted button packets; v1.2.3 flushed pending
+> motion before buttons; v1.2.2 fixed clicks turning into drags and stuck buttons after a lost
+> UDP packet. Motion and ping packets carry the master's pressed-button mask; the client
+> releases only after the mask has stayed "up" for 250 ms, so a real drag is never cut off.
+> Held buttons are also released on control end, desktop switch and exit.
 > v1.2.1 fixes a 1.2.0 regression: copying a normal-sized folder with Ctrl+C did nothing
 > because the legacy whole-tree frame builder had been removed. Normal folder copy works
 > again exactly as in 1.1.15 (128 MB / 5,000 entries).
@@ -99,7 +93,7 @@ directions, and the controlling machine's cursor disappears while the peer is in
 Download the latest installer from **[Releases](https://github.com/caronyang/LAN-KVM/releases/latest)**:
 
 ```
-LAN-KVM-Setup-1.2.6.exe
+LAN-KVM-Setup-1.2.7.exe
 ```
 
 **Run the installer as administrator** (right-click → *Run as administrator*, or accept the
@@ -117,7 +111,7 @@ auto-start entry. Uninstall from Windows *Settings → Apps*.
 Silent install for IT deployment — run from an **elevated** PowerShell or Command Prompt:
 
 ```powershell
-LAN-KVM-Setup-1.2.6.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+LAN-KVM-Setup-1.2.7.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 ## If the mouse gets stuck
@@ -152,7 +146,7 @@ Prerequisites: Rust 1.80+, Visual Studio Build Tools (MSVC), Inno Setup 6.7+ (in
 
 ```powershell
 cargo build --release -p lankvm-app -p lankvm-service
-installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.6.exe
+installer\build.cmd        # -> dist-app\LAN-KVM-Setup-1.2.7.exe
 ```
 
 Local checks:
@@ -192,6 +186,7 @@ cargo build -p lankvm-devtools
 - [Release notes v1.2.4](docs/release-notes-v1.2.4.md)
 - [Release notes v1.2.5](docs/release-notes-v1.2.5.md)
 - [Release notes v1.2.6](docs/release-notes-v1.2.6.md)
+- [Release notes v1.2.7](docs/release-notes-v1.2.7.md)
 - [Log rotation and bundles](docs/16-log-retention.md)
 - [AV / EDR and code signing strategy](docs/04-av-and-signing.md)
 

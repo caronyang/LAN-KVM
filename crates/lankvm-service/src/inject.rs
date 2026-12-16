@@ -21,9 +21,14 @@ pub enum InjectEvent {
         dx: i32,
         dy: i32,
     },
+    MoveAbsolute {
+        x: i32,
+        y: i32,
+    },
     Button {
         button: u8,
         down: bool,
+        pos: Option<(i32, i32)>,
     },
     Key {
         scan: u16,

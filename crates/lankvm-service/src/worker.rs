@@ -219,46 +219,89 @@ fn injector_main(rx: Receiver<InjectEvent>, desktop: String, desktop_handle: isi
             },
         };
 
-        // Drain any queued motion into a single relative move. After a network
-        // stall the queue can hold hundreds of stale packets; replaying them
-        // one by one made the cursor lag and then jump.
-        if let InjectEvent::Motion { mut dx, mut dy } = event {
-            loop {
-                match rx.try_recv() {
-                    Ok(InjectEvent::Motion {
-                        dx: next_dx,
-                        dy: next_dy,
-                    }) => {
-                        dx = dx.saturating_add(next_dx);
-                        dy = dy.saturating_add(next_dy);
-                    }
-                    Ok(other) => {
-                        pending = Some(other);
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        apply(
-                            &desktop,
-                            InjectEvent::Motion { dx, dy },
-                            &mut pressed,
-                            &mut shift_down,
-                            &mut buttons,
-                        );
-                        release_keys(&mut pressed);
-                        release_buttons(&mut buttons);
-                        return;
+        // Drain any queued motion into a single move. After a network stall
+        // the queue can hold hundreds of stale packets; replaying them one by
+        // one made the cursor lag and then jump. Absolute moves are positions,
+        // so only the newest queued position matters; relative (legacy) moves
+        // are summed.
+        match event {
+            InjectEvent::Motion { mut dx, mut dy } => {
+                loop {
+                    match rx.try_recv() {
+                        Ok(InjectEvent::Motion {
+                            dx: next_dx,
+                            dy: next_dy,
+                        }) => {
+                            dx = dx.saturating_add(next_dx);
+                            dy = dy.saturating_add(next_dy);
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            apply(
+                                &desktop,
+                                InjectEvent::Motion { dx, dy },
+                                &mut pressed,
+                                &mut shift_down,
+                                &mut buttons,
+                            );
+                            release_keys(&mut pressed);
+                            release_buttons(&mut buttons);
+                            return;
+                        }
                     }
                 }
+                apply(
+                    &desktop,
+                    InjectEvent::Motion { dx, dy },
+                    &mut pressed,
+                    &mut shift_down,
+                    &mut buttons,
+                );
+                continue;
             }
-            apply(
-                &desktop,
-                InjectEvent::Motion { dx, dy },
-                &mut pressed,
-                &mut shift_down,
-                &mut buttons,
-            );
-            continue;
+            InjectEvent::MoveAbsolute { mut x, mut y } => {
+                loop {
+                    match rx.try_recv() {
+                        Ok(InjectEvent::MoveAbsolute {
+                            x: next_x,
+                            y: next_y,
+                        }) => {
+                            x = next_x;
+                            y = next_y;
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            apply(
+                                &desktop,
+                                InjectEvent::MoveAbsolute { x, y },
+                                &mut pressed,
+                                &mut shift_down,
+                                &mut buttons,
+                            );
+                            release_keys(&mut pressed);
+                            release_buttons(&mut buttons);
+                            return;
+                        }
+                    }
+                }
+                apply(
+                    &desktop,
+                    InjectEvent::MoveAbsolute { x, y },
+                    &mut pressed,
+                    &mut shift_down,
+                    &mut buttons,
+                );
+                continue;
+            }
+            _ => {}
         }
 
         apply(&desktop, event, &mut pressed, &mut shift_down, &mut buttons);
@@ -315,7 +358,23 @@ fn apply(
                 log_inject_failure(desktop, "Motion");
             }
         }
-        InjectEvent::Button { button, down } => {
+        InjectEvent::MoveAbsolute { x, y } => {
+            let ok = win::move_absolute_exact(x, y);
+            inject::note_result(ok);
+            if !ok {
+                INJECT_FAIL.fetch_add(1, Ordering::Relaxed);
+                log_inject_failure(desktop, "MoveAbsolute");
+            }
+        }
+        InjectEvent::Button { button, down, pos } => {
+            // Snap to the master's tracked pointer before the button event so
+            // a lost or delayed motion packet cannot shift the click.
+            let snap_ok = match pos {
+                Some((x, y)) if win::cursor_pos().map(|p| (p.x, p.y)).ok() != Some((x, y)) => {
+                    Some(win::move_absolute_exact(x, y))
+                }
+                _ => None,
+            };
             // Capture the real injection-time state before SendInput: the
             // cursor position, window under the point, foreground/active/
             // focus/capture state, and the SendInput result.
@@ -326,11 +385,16 @@ fn apply(
             } else {
                 io::Error::last_os_error().raw_os_error().unwrap_or(-1)
             };
+            let snap = match snap_ok {
+                Some(true) => " snap=ok",
+                Some(false) => " snap=fail",
+                None => "",
+            };
             log(
                 "session",
                 format!(
-                    "[inject] b={button} down={} {context} ok={ok} err={err}",
-                    u8::from(down)
+                    "[inject] b={button} down={} {context} ok={ok} err={err}{snap}",
+                    u8::from(down),
                 ),
             );
             inject::note_result(ok);

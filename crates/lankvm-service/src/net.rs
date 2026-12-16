@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lankvm_input::ReturnPush;
-use lankvm_net::{Packet, PacketKind, BUTTON_MASK_ALL, FLAG_BUTTON_STATE, FLAG_RELEASE_POSITION};
+use lankvm_net::{
+    Packet, PacketKind, BUTTON_MASK_ALL, BUTTON_MASK_INLINE_SHIFT, FLAG_BUTTON_POS,
+    FLAG_BUTTON_STATE, FLAG_MASK_INLINE, FLAG_RELEASE_POSITION,
+};
 
 use crate::desktop;
 use crate::inject::{self, submit, InjectEvent};
@@ -40,23 +43,24 @@ pub fn start_client(port: u16, stop: Arc<AtomicBool>, release_px: i32) -> Result
     Ok(())
 }
 
-/// True when at least one datagram is already queued on the socket. Used at
-/// the click-settle deadline so a Motion that has already arrived is read
-/// (and sequence-ordered) before a due Button is injected.
-fn socket_has_data(socket: &UdpSocket) -> bool {
-    use std::mem::zeroed;
-    use std::os::windows::io::AsRawSocket;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Networking::WinSock::{select, FD_SET, SOCKET, TIMEVAL};
-    let mut set: FD_SET = unsafe { zeroed() };
-    set.fd_count = 1;
-    set.fd_array[0] = socket.as_raw_socket() as SOCKET;
-    let timeout = TIMEVAL {
-        tv_sec: 0,
-        tv_usec: 0,
+fn send_screen(socket: &UdpSocket, seq: &mut u32, addr: SocketAddr) {
+    let Ok(bounds) = win::virtual_bounds() else {
+        return;
     };
-    let ready = unsafe { select(0, &mut set, null_mut(), null_mut(), &timeout) };
-    ready > 0
+    let mut packet = Packet::new(PacketKind::Screen, *seq);
+    *seq = seq.wrapping_add(1);
+    packet.a = bounds.left;
+    packet.b = bounds.top;
+    packet.c = bounds.width();
+    packet.d = bounds.height();
+    let _ = socket.send_to(&packet.encode(), addr);
+}
+
+fn inline_button_mask(flags: u16) -> Option<u32> {
+    if flags & FLAG_MASK_INLINE == 0 {
+        return None;
+    }
+    Some(((flags >> BUTTON_MASK_INLINE_SHIFT) & 0x1f) as u32)
 }
 
 fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
@@ -70,12 +74,10 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
     // the master's mask so a lost packet cannot leave a button stuck, while a
     // real drag keeps the bit set and is never cut off.
     let mut buttons = ButtonSync::new();
-    let mut input_queue = InputQueue::new();
-    let mut click_diag = ClickDiag::new();
-    let mut read_timeout = Duration::from_millis(100);
     let mut entry_edge = 1i32;
     let mut edge_push = ReturnPush::new(release_px);
     let mut bounds = None;
+    let mut last_abs_x = 0i32;
     let mut last_desktop_gen = desktop::generation();
     // Only send unsolicited keepalives to an address that recently sent us
     // real input. Local health probes use a short-lived socket; replying to
@@ -89,44 +91,21 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
     let mut rx_packets = 0u64;
     let mut max_gap_ms = 0u64;
     let mut btn_packets = 0u64;
-    let mut late_motions = 0u64;
-    let mut held_motions = 0u64;
+    let mut abs_moves = 0u64;
 
     while !stop.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        // Before a due button is injected, read any datagram already waiting
-        // in the socket buffer. Otherwise a Motion that arrived just before
-        // the deadline could still sit unread while the button is applied.
-        if input_queue.is_due(now) && !socket_has_data(&socket) {
-            input_queue.drain_due(now, &mut buttons, &mut click_diag);
-            continue;
-        }
-        // Wake up on time to inject a settled click even when no packet
-        // arrives in between.
-        let desired_timeout = match input_queue.next_due() {
-            Some(due) => due
-                .saturating_duration_since(now)
-                .clamp(Duration::from_millis(1), Duration::from_millis(100)),
-            None => Duration::from_millis(100),
-        };
-        if desired_timeout != read_timeout {
-            let _ = socket.set_read_timeout(Some(desired_timeout));
-            read_timeout = desired_timeout;
-        }
-
         if last_stats.elapsed() >= Duration::from_secs(5) {
             last_stats = Instant::now();
             log(
                 "session",
                 format!(
-                    "[net] rx={rx_packets} max_gap={max_gap_ms}ms controlled={controlled} btnpkts={btn_packets} late={late_motions} hold={held_motions}"
+                    "[net] rx={rx_packets} max_gap={max_gap_ms}ms controlled={controlled} btnpkts={btn_packets} abs={abs_moves}"
                 ),
             );
             rx_packets = 0;
             max_gap_ms = 0;
             btn_packets = 0;
-            late_motions = 0;
-            held_motions = 0;
+            abs_moves = 0;
         }
 
         // Unsolicited keepalive: the master's timeout must not depend on its
@@ -151,7 +130,6 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
         if gen != last_desktop_gen {
             last_desktop_gen = gen;
             edge_push.reset();
-            input_queue.clear();
             log("session", "desktop changed -> edge accumulator reset");
         }
 
@@ -161,7 +139,6 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
         if controlled && last_packet.elapsed() > Duration::from_secs(15) {
             controlled = false;
             edge_push.reset();
-            input_queue.clear();
             submit(InjectEvent::Release);
             if let Some(addr) = master_addr {
                 let mut release = Packet::new(PacketKind::Release, seq);
@@ -212,35 +189,47 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                     log("session", format!("master connected from {addr}"));
                     last_hello = true;
                 }
+                send_screen(&socket, &mut seq, addr);
             }
             PacketKind::Switch => {
                 entry_edge = packet.b.clamp(1, 2);
                 edge_push.reset();
                 // A new control session starts with no buttons held; the
                 // injector also releases any leftovers.
-                input_queue.clear();
                 buttons.reset();
                 controlled = true;
                 bounds = win::virtual_bounds().ok();
                 let ratio = packet.a.clamp(0, 65_535) as u16;
+                let mut entry_y = None;
+                if let Some(bounds) = bounds {
+                    let ratio_f = ratio as f32 / 65_535.0;
+                    let y =
+                        bounds.top + (ratio_f * (bounds.height().max(2) - 1) as f32).round() as i32;
+                    let x = if entry_edge == 2 {
+                        bounds.right - 1
+                    } else {
+                        bounds.left
+                    };
+                    let _ = win::warp_cursor(x, y);
+                    last_abs_x = x;
+                    entry_y = Some(y);
+                }
                 log(
                     "session",
                     format!(
-                        "switch: controlled=true entry_edge={entry_edge} ratio={ratio} bounds={bounds:?}"
+                        "switch: controlled=true entry_edge={entry_edge} ratio={ratio} bounds={bounds:?} entry=({}, {:?})",
+                        last_abs_x, entry_y
                     ),
                 );
                 submit(InjectEvent::Switch { ratio, entry_edge });
+                send_screen(&socket, &mut seq, addr);
             }
             PacketKind::Motion => {
                 if !controlled {
                     continue;
                 }
-                // Hand back only when the real cursor is at the entry edge and
-                // is being pushed further outward. The old code summed every
-                // delta since the switch; injected motion is accelerated and
-                // clamped, so that sum drifted away from the actual pointer
-                // and, once it was positive enough, every retry at the edge
-                // made no progress (the push only paid back the drift).
+                // Legacy relative motion (old master): hand back only when the
+                // real cursor is at the entry edge and pushed further outward.
                 let cursor = win::cursor_pos().ok();
                 let at_edge = match (bounds.as_ref(), cursor) {
                     (Some(bounds), Some(cursor)) => {
@@ -252,100 +241,87 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                     }
                     _ => false,
                 };
-                // Positive points across the entry edge, towards the master.
                 let outward = if entry_edge == 1 { -packet.a } else { packet.a };
                 if edge_push.update(at_edge, outward) {
-                    let pushed = edge_push.pushed();
-                    let (exit_y, ratio) = exit_position();
-                    let mut release = Packet::new(PacketKind::Release, seq);
-                    seq = seq.wrapping_add(1);
-                    release.a = 5; // edge
-                                   // Tell the master where we left so the pointer comes back
-                                   // at this height instead of the old entry point.
-                    release.b = ratio;
-                    release.flags = FLAG_RELEASE_POSITION;
-                    let _ = socket.send_to(&release.encode(), addr);
-                    controlled = false;
-                    edge_push.reset();
+                    release_at_edge(&socket, &mut seq, addr, &mut controlled, &mut edge_push);
                     submit(InjectEvent::Release);
-                    log(
-                        "session",
-                        format!(
-                            "cursor at entry edge -> release (push={pushed}px cursor={cursor:?}, edge={entry_edge}, y={exit_y}, ratio={ratio})"
-                        ),
-                    );
+                    log("session", "cursor at entry edge -> release");
                     continue;
                 }
-                // Count how the sequence scheduler resolves motion around a
-                // pending button: pre-click motion (lower seq) arriving after
-                // the button packet is applied before the click; post-click
-                // motion (higher seq) is held until after the click.
-                if input_queue.has_button_after(packet.seq) {
-                    late_motions += 1;
-                } else if input_queue.has_button_before(packet.seq) {
-                    held_motions += 1;
-                }
-                let now = Instant::now();
-                input_queue.push(
-                    now,
-                    packet.seq,
-                    QueuedInput::Motion {
-                        dx: packet.a,
-                        dy: packet.b,
-                    },
-                );
-                // Reconcile after the motion is queued: a lost button-up is
-                // released only after the pointer has reached its new spot,
-                // and the mask never presses buttons.
+                submit(InjectEvent::Motion {
+                    dx: packet.a,
+                    dy: packet.b,
+                });
                 if packet.flags & FLAG_BUTTON_STATE != 0 {
+                    buttons.release_from_mask(packet.c as u32, Instant::now(), RELEASE_GRACE);
+                }
+            }
+            PacketKind::MotionAbs => {
+                if !controlled {
+                    continue;
+                }
+                let dx = packet.c;
+                let at_edge = match bounds.as_ref() {
+                    Some(bounds) => {
+                        if entry_edge == 1 {
+                            last_abs_x <= bounds.left
+                        } else {
+                            last_abs_x >= bounds.right - 1
+                        }
+                    }
+                    None => false,
+                };
+                let outward = if entry_edge == 1 { -dx } else { dx };
+                if edge_push.update(at_edge, outward) {
+                    release_at_edge(&socket, &mut seq, addr, &mut controlled, &mut edge_push);
+                    submit(InjectEvent::Release);
+                    log("session", "cursor at entry edge -> release");
+                    continue;
+                }
+                last_abs_x = packet.a;
+                submit(InjectEvent::MoveAbsolute {
+                    x: packet.a,
+                    y: packet.b,
+                });
+                abs_moves += 1;
+                if let Some(mask) = inline_button_mask(packet.flags) {
+                    buttons.release_from_mask(mask, Instant::now(), RELEASE_GRACE);
+                } else if packet.flags & FLAG_BUTTON_STATE != 0 {
                     buttons.release_from_mask(packet.c as u32, Instant::now(), RELEASE_GRACE);
                 }
             }
             PacketKind::Button => {
                 if controlled {
                     btn_packets += 1;
-                    let now = Instant::now();
-                    input_queue.push(
-                        now + CLICK_SETTLE,
-                        packet.seq,
-                        QueuedInput::Button {
-                            button: packet.a as u8,
-                            down: packet.b != 0,
-                            arrived: now,
-                        },
-                    );
+                    let pos = if packet.flags & FLAG_BUTTON_POS != 0 {
+                        Some((packet.c, packet.d))
+                    } else {
+                        None
+                    };
+                    apply_button(&mut buttons, packet.seq, packet.a as u8, packet.b != 0, pos);
                 }
             }
             PacketKind::Key => {
                 if controlled {
-                    input_queue.push(
-                        Instant::now(),
-                        packet.seq,
-                        QueuedInput::Key {
-                            scan: packet.a as u16,
-                            down: packet.b != 0,
-                            extended: packet.c != 0,
-                            shift: packet.flags & 1 != 0,
-                            shift_known: packet.flags & 2 != 0,
-                        },
-                    );
+                    submit(InjectEvent::Key {
+                        scan: packet.a as u16,
+                        down: packet.b != 0,
+                        extended: packet.c != 0,
+                        shift: packet.flags & 1 != 0,
+                        shift_known: packet.flags & 2 != 0,
+                    });
                 }
             }
             PacketKind::Wheel => {
                 if controlled {
-                    input_queue.push(
-                        Instant::now(),
-                        packet.seq,
-                        QueuedInput::Wheel {
-                            delta: packet.a,
-                            horizontal: packet.b != 0,
-                        },
-                    );
+                    submit(InjectEvent::Wheel {
+                        delta: packet.a,
+                        horizontal: packet.b != 0,
+                    });
                 }
             }
             PacketKind::Release => {
                 controlled = false;
-                input_queue.clear();
                 buttons.reset();
                 inject::clear_fail_streak();
                 submit(InjectEvent::Release);
@@ -365,8 +341,9 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
                 if let Err(err) = socket.send_to(&pong.encode(), addr) {
                     log("session", format!("UDP pong failed: {err}"));
                 }
+                send_screen(&socket, &mut seq, addr);
             }
-            PacketKind::Pong => {}
+            PacketKind::Pong | PacketKind::Screen => {}
         }
     }
 
@@ -381,6 +358,31 @@ fn client_loop(socket: UdpSocket, stop: Arc<AtomicBool>, release_px: i32) {
         );
         std::process::exit(1);
     }
+}
+
+fn release_at_edge(
+    socket: &UdpSocket,
+    seq: &mut u32,
+    addr: SocketAddr,
+    controlled: &mut bool,
+    edge_push: &mut ReturnPush,
+) {
+    let pushed = edge_push.pushed();
+    let (exit_y, ratio) = exit_position();
+    let mut release = Packet::new(PacketKind::Release, *seq);
+    *seq = seq.wrapping_add(1);
+    release.a = 5; // edge
+    release.b = ratio;
+    release.flags = FLAG_RELEASE_POSITION;
+    let _ = socket.send_to(&release.encode(), addr);
+    *controlled = false;
+    edge_push.reset();
+    log(
+        "session",
+        format!(
+            "cursor at entry edge -> release (push={pushed}px cursor_y={exit_y} ratio={ratio})"
+        ),
+    );
 }
 
 /// How long the master's mask must stay "up" before a held button is
@@ -423,8 +425,7 @@ impl ButtonSync {
     /// Releases buttons whose up packet was lost. The mask must stay "up" for
     /// `grace` before a held button is released, so a real drag is never cut
     /// off. This never presses a button: presses come from explicit Button
-    /// packets, which the master sends only after flushing motion to the click
-    /// position.
+    /// packets carrying the exact pointer position.
     fn release_from_mask(&mut self, mask: u32, now: Instant, grace: Duration) {
         let mask = mask & BUTTON_MASK_ALL;
         if mask != self.last_mask {
@@ -440,6 +441,7 @@ impl ButtonSync {
                 submit(InjectEvent::Button {
                     button,
                     down: false,
+                    pos: None,
                 });
                 self.held &= !bit;
             }
@@ -477,211 +479,27 @@ impl ButtonSync {
     }
 }
 
-/// Short delay before injecting an explicit button event. Because the queue
-/// is ordered by the master's packet sequence number, motions sent before the
-/// click (lower seq) that arrive during this window are applied first, while
-/// motions sent after the click (higher seq) stay behind it instead of
-/// shifting the click position.
-const CLICK_SETTLE: Duration = Duration::from_millis(8);
-
-enum QueuedInput {
-    Motion {
-        dx: i32,
-        dy: i32,
-    },
-    Button {
-        button: u8,
-        down: bool,
-        arrived: Instant,
-    },
-    Key {
-        scan: u16,
-        down: bool,
-        extended: bool,
-        shift: bool,
-        shift_known: bool,
-    },
-    Wheel {
-        delta: i32,
-        horizontal: bool,
-    },
-}
-
-struct QueuedEvent {
-    due: Instant,
-    seq: u32,
-    input: QueuedInput,
-}
-
-/// Client-side input scheduler ordered by the master's packet sequence number.
-///
-/// Master input packets are sent by one thread with a monotonically increasing
-/// `seq`, so `seq` order is the true order of motion, button, key and wheel
-/// events. Events are normally applied immediately; a Button is held for
-/// CLICK_SETTLE and blocks later-seq events until it is due. A Motion sent
-/// before the button (lower seq) that arrives after the button packet is
-/// inserted ahead of it and applied first. This removes the need to blindly
-/// apply every motion that happens to arrive during the settle window (which
-/// could move the click past the target when the user is already moving on).
-struct InputQueue {
-    items: Vec<QueuedEvent>,
-}
-
-fn seq_before(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
-}
-
-impl InputQueue {
-    fn new() -> Self {
-        Self { items: Vec::new() }
-    }
-
-    fn push(&mut self, due: Instant, seq: u32, input: QueuedInput) {
-        // Stable insertion after equal sequence numbers: duplicate copies of
-        // a button packet keep arrival order.
-        let pos = self
-            .items
-            .iter()
-            .position(|entry| seq_before(seq, entry.seq))
-            .unwrap_or(self.items.len());
-        self.items.insert(pos, QueuedEvent { due, seq, input });
-    }
-
-    fn next_due(&self) -> Option<Instant> {
-        self.items.first().map(|entry| entry.due)
-    }
-
-    fn is_due(&self, now: Instant) -> bool {
-        self.items.first().is_some_and(|entry| entry.due <= now)
-    }
-
-    fn has_button_before(&self, seq: u32) -> bool {
-        self.items.iter().any(|entry| {
-            matches!(entry.input, QueuedInput::Button { .. }) && seq_before(entry.seq, seq)
-        })
-    }
-
-    fn has_button_after(&self, seq: u32) -> bool {
-        self.items.iter().any(|entry| {
-            matches!(entry.input, QueuedInput::Button { .. }) && seq_before(seq, entry.seq)
-        })
-    }
-
-    fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    /// Applies the lowest-seq event whenever it is due. Higher-seq events
-    /// never jump ahead of a pending button or motion.
-    fn drain_due(&mut self, now: Instant, buttons: &mut ButtonSync, diag: &mut ClickDiag) {
-        while self.items.first().is_some_and(|front| front.due <= now) {
-            let event = self.items.remove(0);
-            match event.input {
-                QueuedInput::Motion { dx, dy } => {
-                    diag.last_motion = Some(now);
-                    diag.log_motion_after_button(now, event.seq, dx, dy);
-                    submit(InjectEvent::Motion { dx, dy });
-                }
-                QueuedInput::Button {
-                    button,
-                    down,
-                    arrived,
-                } => {
-                    apply_button(buttons, event.seq, button, down, now, arrived, diag);
-                }
-                QueuedInput::Key {
-                    scan,
-                    down,
-                    extended,
-                    shift,
-                    shift_known,
-                } => {
-                    submit(InjectEvent::Key {
-                        scan,
-                        down,
-                        extended,
-                        shift,
-                        shift_known,
-                    });
-                }
-                QueuedInput::Wheel { delta, horizontal } => {
-                    submit(InjectEvent::Wheel { delta, horizontal });
-                }
-            }
-        }
-    }
-}
-
-struct ClickDiag {
-    last_motion: Option<Instant>,
-    last_button: Option<(Instant, u8)>,
-    motion_after_logged: bool,
-}
-
-impl ClickDiag {
-    fn new() -> Self {
-        Self {
-            last_motion: None,
-            last_button: None,
-            motion_after_logged: false,
-        }
-    }
-
-    /// First motion applied within 80 ms after a button: useful to see in a
-    /// collected log whether cursor motion happened right around a click.
-    fn log_motion_after_button(&mut self, now: Instant, seq: u32, dx: i32, dy: i32) {
-        let Some((at, button)) = self.last_button else {
-            return;
-        };
-        let after = now.saturating_duration_since(at);
-        if after > Duration::from_millis(80) || self.motion_after_logged {
-            return;
-        }
-        self.motion_after_logged = true;
-        log(
-            "session",
-            format!(
-                "[click-move] after={:.1}ms of_btn={button} seq={seq} delta=({dx}, {dy}) at={}",
-                after.as_secs_f64() * 1000.0,
-                cursor_text(),
-            ),
-        );
-    }
-}
-
-fn cursor_text() -> String {
-    match win::cursor_pos() {
-        Ok(p) => format!("({}, {})", p.x, p.y),
-        Err(_) => "?".to_string(),
-    }
-}
-
 fn apply_button(
     buttons: &mut ButtonSync,
     seq: u32,
     button: u8,
     down: bool,
-    now: Instant,
-    arrived: Instant,
-    diag: &mut ClickDiag,
+    pos: Option<(i32, i32)>,
 ) {
     if buttons.accept_button_seq(seq) && buttons.button(button, down) {
-        let since_move = match diag.last_motion {
-            Some(at) => format!("{}", now.saturating_duration_since(at).as_millis()),
-            None => "none".to_string(),
+        let target = match pos {
+            Some((x, y)) => format!("({x}, {y})"),
+            None => "rel".to_string(),
         };
         log(
             "session",
             format!(
-                "[click] seq={seq} b={button} down={} waited={}ms since_move={since_move}ms {}",
+                "[click] seq={seq} b={button} down={} target={target} {}",
                 u8::from(down),
-                now.saturating_duration_since(arrived).as_millis(),
                 win::click_context(),
             ),
         );
-        diag.last_button = Some((now, button));
-        diag.motion_after_logged = false;
-        submit(InjectEvent::Button { button, down });
+        submit(InjectEvent::Button { button, down, pos });
     }
 }
 
@@ -691,9 +509,6 @@ fn apply_button(
 /// Vertical cursor position (0..=65535) on this desktop, or -1 when unknown.
 /// Sent with an edge release so the master returns the pointer at the height
 /// it left at instead of the height it entered at.
-/// Cursor (y, height ratio 0..=65535) on this desktop, or (-1, -1) when it
-/// cannot be read. Logged and sent with an edge release so the master returns
-/// the pointer at the height it left at.
 fn exit_position() -> (i32, i32) {
     let Ok(bounds) = win::virtual_bounds() else {
         return (-1, -1);
@@ -741,143 +556,11 @@ mod tests {
     }
 
     #[test]
-    fn button_waits_for_the_settle_window() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (tx, rx) = channel();
-        inject::set_sender(tx);
-
-        let mut sync = ButtonSync::new();
-        let mut queue = InputQueue::new();
-        let mut diag = ClickDiag::new();
-        let start = Instant::now();
-        queue.push(
-            start + CLICK_SETTLE,
-            1,
-            QueuedInput::Button {
-                button: 1,
-                down: true,
-                arrived: start,
-            },
-        );
-        queue.drain_due(start + Duration::from_millis(1), &mut sync, &mut diag);
-        assert_eq!(sync.held, 0);
-        queue.drain_due(
-            start + CLICK_SETTLE + Duration::from_millis(1),
-            &mut sync,
-            &mut diag,
-        );
-        assert_eq!(sync.held, 1);
-
-        let events: Vec<InjectEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            events[0],
-            InjectEvent::Button {
-                button: 1,
-                down: true
-            }
-        ));
-        inject::clear_sender();
-    }
-
-    #[test]
-    fn pre_click_motion_arriving_late_is_applied_before_the_click() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (tx, rx) = channel();
-        inject::set_sender(tx);
-
-        let mut sync = ButtonSync::new();
-        let mut queue = InputQueue::new();
-        let mut diag = ClickDiag::new();
-        let start = Instant::now();
-        queue.push(
-            start + CLICK_SETTLE,
-            12,
-            QueuedInput::Button {
-                button: 1,
-                down: true,
-                arrived: start,
-            },
-        );
-        // Motion seq 11 was sent before the button but its datagram arrived
-        // after the button packet.
-        queue.push(
-            start + Duration::from_millis(1),
-            11,
-            QueuedInput::Motion { dx: 10, dy: 0 },
-        );
-
-        // The lower-seq motion is due now, so it is applied ahead of the
-        // still-pending button.
-        queue.drain_due(start + Duration::from_millis(2), &mut sync, &mut diag);
-        assert_eq!(sync.held, 0);
-        let events: Vec<InjectEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], InjectEvent::Motion { dx: 10, dy: 0 }));
-
-        queue.drain_due(
-            start + CLICK_SETTLE + Duration::from_millis(1),
-            &mut sync,
-            &mut diag,
-        );
-        let events: Vec<InjectEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            events[0],
-            InjectEvent::Button {
-                button: 1,
-                down: true
-            }
-        ));
-        inject::clear_sender();
-    }
-
-    #[test]
-    fn post_click_motion_is_held_until_after_the_click() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let (tx, rx) = channel();
-        inject::set_sender(tx);
-
-        let mut sync = ButtonSync::new();
-        let mut queue = InputQueue::new();
-        let mut diag = ClickDiag::new();
-        let start = Instant::now();
-        queue.push(
-            start + CLICK_SETTLE,
-            10,
-            QueuedInput::Button {
-                button: 1,
-                down: true,
-                arrived: start,
-            },
-        );
-        queue.push(
-            start + Duration::from_millis(1),
-            11,
-            QueuedInput::Motion { dx: 20, dy: 0 },
-        );
-
-        // Motion seq 11 is due, but it was sent after the click and must not
-        // shift the click position: it waits behind the pending button.
-        queue.drain_due(start + Duration::from_millis(2), &mut sync, &mut diag);
-        assert!(rx.try_iter().next().is_none());
-
-        queue.drain_due(
-            start + CLICK_SETTLE + Duration::from_millis(1),
-            &mut sync,
-            &mut diag,
-        );
-        let events: Vec<InjectEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            events[0],
-            InjectEvent::Button {
-                button: 1,
-                down: true
-            }
-        ));
-        assert!(matches!(events[1], InjectEvent::Motion { dx: 20, dy: 0 }));
-        inject::clear_sender();
+    fn inline_mask_is_decoded_only_when_flagged() {
+        assert_eq!(inline_button_mask(0), None);
+        assert_eq!(inline_button_mask(1), None);
+        let flags = FLAG_MASK_INLINE | (0b10101 << BUTTON_MASK_INLINE_SHIFT);
+        assert_eq!(inline_button_mask(flags), Some(0b10101));
     }
 
     #[test]
@@ -953,7 +636,8 @@ mod tests {
             events[0],
             InjectEvent::Button {
                 button: 1,
-                down: false
+                down: false,
+                pos: None
             }
         ));
         inject::clear_sender();
